@@ -376,6 +376,31 @@ bool QDltFilterList::LoadFilter(QString _filename, bool replace){
 
     file.close();
 
+    /* Compile the regular expressions of the newly loaded filters only.
+     * QDltFilter::match() uses the compiled QRegularExpression objects
+     * (payloadRegularExpression, headerRegularExpression, ...) rather than
+     * the raw QString fields. Without compiling them, the enableRegexp_*
+     * flags loaded from the .dlf file have no effect. The command line
+     * tools (DltFileExporter / QDltExporter) rely on this compilation,
+     * the GUI compiles the filters again after they have been added to the
+     * project (MainWindow::filterUpdate). The filters that are already in
+     * the list were compiled when they were loaded or edited, so they are
+     * not compiled again when filters are appended. */
+    for (int numfilter = 0; numfilter < loadedFilters.size(); ++numfilter)
+    {
+        QDltFilter *loadedFilter = loadedFilters[numfilter];
+
+        if(loadedFilter->enableRegexp_Appid || loadedFilter->enableRegexp_Context
+           || loadedFilter->enableRegexp_Header || loadedFilter->enableRegexp_Payload)
+        {
+            if(!loadedFilter->compileRegexps())
+            {
+                qDebug() << "Error compiling a regexp of filter" << loadedFilter->name
+                         << "loaded from" << _filename;
+            }
+        }
+    }
+
     if(replace)
         clearFilter();
 
