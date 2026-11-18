@@ -6209,10 +6209,10 @@ void MainWindow::on_actionShortcuts_List_triggered(){
     const QString shortcutSaveProject = "Ctrl + Shift + S";
     const QString shortcutExpandAllECU = "Ctrl++";
     const QString shortcutCollapseAllECU = "Ctrl+";
-    const QString shortcutCopyPayload = "Ctrl + P";
-    const QString shortcutMark = "Ctrl + M";
-    const QString shortcutNextMark = "F4";
-    const QString shortcutPrevMark = "F5";
+    const QString shortcutCopyPayload = settings->value("shortcuts/copypayload","Ctrl+P").toString();
+    const QString shortcutMark = settings->value("shortcuts/mark","Ctrl+M").toString();
+    const QString shortcutNextMark = settings->value("shortcuts/nextmarked","F4").toString();
+    const QString shortcutPrevMark = settings->value("shortcuts/prevmarked","F5").toString();
     const QString shortcutInfo = "F1";
     const QString shortcutQuit = "Ctrl + Q";
 
