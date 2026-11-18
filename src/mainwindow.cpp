@@ -352,17 +352,25 @@ MainWindow::~MainWindow()
 void MainWindow::initState()
 {
     /* Shortcut for Copy Selection Payload to Clipboard */
-    copyPayloadShortcut = new QShortcut(QKeySequence("Ctrl+P"), this);
+    copyPayloadShortcut = new QShortcut(
+        QKeySequence(
+            settings->value(
+                "shortcuts/copypayload",
+                "Ctrl+P"
+            ).toString()
+        ),
+        this
+    );
     connect(copyPayloadShortcut, &QShortcut::activated, this, &MainWindow::onActionMenuConfigCopyPayloadToClipboardTriggered);
   
     /* Shortcut for Mark/Unmark lines */
-    markShortcut = new QShortcut(QKeySequence("Ctrl+M"), this);
+    markShortcut = new QShortcut(QKeySequence(settings->value("shortcuts/mark","Ctrl+M").toString()), this);
     connect(markShortcut, &QShortcut::activated, this, &MainWindow::mark_unmark_lines);
 
     /* Shortcuts for traversing manually marked messages */
-    nextMarkedShortcut = new QShortcut(QKeySequence("F4"), this);
+    nextMarkedShortcut = new QShortcut(QKeySequence(settings->value("shortcuts/nextmarked","F4").toString()), this);
     connect(nextMarkedShortcut, &QShortcut::activated, this, &MainWindow::goto_next_marked_line);
-    prevMarkedShortcut = new QShortcut(QKeySequence("F5"), this);
+    prevMarkedShortcut = new QShortcut(QKeySequence(settings->value("shortcuts/prevmarked","F5").toString()), this);
     connect(prevMarkedShortcut, &QShortcut::activated, this, &MainWindow::goto_prev_marked_line);
 
     /* Settings */
@@ -747,9 +755,9 @@ void MainWindow::initSignalConnections()
     ui->searchToolbar->insertWidget(before, searchInput);
 
     /* adding shortcuts - regard: in the search window, the signal is caught by another way, this here only catches the keys when main window is active */
-    m_shortcut_searchnext = new QShortcut(QKeySequence("F3"), this);
+    m_shortcut_searchnext = new QShortcut(QKeySequence(settings->value("shortcuts/searchnext","F3").toString()), this);
     connect(m_shortcut_searchnext, &QShortcut::activated, m_searchDlg, &CSearchDialog::findNextClicked);
-    m_shortcut_searchprev = new QShortcut(QKeySequence("F2"), this);
+    m_shortcut_searchprev = new QShortcut(QKeySequence(settings->value("shortcuts/searchprev","F2").toString()), this);
     connect(m_shortcut_searchprev, &QShortcut::activated, m_searchDlg, &CSearchDialog::findPreviousClicked);
 
     connect(ui->tableView->horizontalHeader(), SIGNAL(sectionDoubleClicked(int)), this, SLOT(sectionInTableDoubleClicked(int)));
