@@ -116,6 +116,9 @@ target_include_directories(qdlt PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR})
 
+target_include_directories(qdlt INTERFACE
+    ${CMAKE_SOURCE_DIR}/qdlt)
+
 target_link_libraries(qdlt PUBLIC
     ${QT_PREFIX}::Core
     ${QT_PREFIX}::Network

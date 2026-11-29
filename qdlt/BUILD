@@ -165,6 +165,9 @@ cc_library(
         "dlt_common.h",
         "dlt_common_cfg.h",
     ],
+    visibility = [
+        "//qdlt/tests:__pkg__",
+    ],
     deps = [
         ":dlt_protocol",
         ":dlt_types",
@@ -208,6 +211,9 @@ cc_library(
     name = "argument",
     srcs = ["qdltargument.cpp"],
     hdrs = ["qdltargument.h"],
+    visibility = [
+        "//qdlt/tests:__pkg__",
+    ],
     deps = [
         ":base",
         ":dlt_common",
@@ -220,6 +226,9 @@ cc_library(
     name = "message",
     srcs = ["qdltmsg.cpp"],
     hdrs = ["qdltmsg.h"],
+    visibility = [
+        "//qdlt/tests:__pkg__",
+    ],
     deps = [
         ":argument",
         ":base",
@@ -232,6 +241,9 @@ cc_library(
     name = "message_wrapper",
     srcs = ["qdltmsgwrapper.cpp"],
     hdrs = ["qdltmsgwrapper.h"],
+    visibility = [
+        "//qdlt/tests:__pkg__",
+    ],
     deps = [
         ":dlt_common",
         ":export_rules",
@@ -280,6 +292,9 @@ cc_library(
     hdrs = [
         "qdltfile.h",
     ],
+    visibility = [
+        "//qdlt/tests:__pkg__",
+    ],
     deps = [
         ":dlt_common",
         ":export_rules",
@@ -317,6 +332,9 @@ cc_library(
     name = "control_message",
     srcs = ["qdltctrlmsg.cpp"],
     hdrs = ["qdltctrlmsg.h"],
+    visibility = [
+        "//qdlt/tests:__pkg__",
+    ],
     deps = [
         ":dlt_common",
         ":export_rules",
@@ -328,6 +346,9 @@ cc_library(
     name = "message_store",
     srcs = ["messagestore.cpp"],
     hdrs = ["messagestore.h"],
+    visibility = [
+        "//qdlt/tests:__pkg__",
+    ],
     deps = [
         ":export_rules",
         ":file",
@@ -342,6 +363,7 @@ cc_library(
     hdrs = [
         "dltmessagematcher.h",
     ],
+    visibility = ["//qdlt/tests:__pkg__"],
     deps = [
         ":export_rules",
         ":message",
@@ -403,6 +425,9 @@ cc_library(
     name = "plugin",
     srcs = ["qdltplugin.cpp"],
     hdrs = ["qdltplugin.h"],
+    visibility = [
+        "//qdlt/tests:__pkg__",
+    ],
     deps = [
         ":export_rules",
         ":message",
@@ -416,6 +441,9 @@ cc_library(
     name = "plugin_manager",
     srcs = ["qdltpluginmanager.cpp"],
     hdrs = ["qdltpluginmanager.h"],
+    visibility = [
+        "//qdlt/tests:__pkg__",
+    ],
     deps = [
         ":connection",
         ":control",

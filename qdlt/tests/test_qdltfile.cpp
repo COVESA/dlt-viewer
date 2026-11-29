@@ -1,13 +1,18 @@
 #include <gtest/gtest.h>
 
+#include <QByteArray>
 #include <QFile>
+#include <QIODevice>
+#include <QString>
 #include <QTemporaryFile>
+#include <QtTypes>
+#include <QVector>
 
 #include <future>
 #include <vector>
 
-#include "messagestore.h"
-#include "qdltfile.h"
+#include "qdlt/messagestore.h"
+#include "qdlt/qdltfile.h"
 
 TEST(QDltFile, callerOwnedReaderReadsIndexedMessages)
 {

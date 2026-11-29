@@ -1,6 +1,11 @@
 #include <gtest/gtest.h>
 
-#include <qdltmsgwrapper.h>
+#include "qdlt/qdltmsgwrapper.h"
+#include "qdlt/dlt_common.h"
+
+#include <cstdint>
+#include <cstring>
+#include <vector>
 
 TEST(QDltMsgWrapper, uint32Serialization) {
     uint32_t value = 0x12345678;

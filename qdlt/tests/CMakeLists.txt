@@ -6,6 +6,7 @@ add_executable(test_qdlt
     test_qdltfile.cpp
     test_qdltpluginmanager.cpp
 )
+
 target_link_libraries(
   test_qdlt
   PRIVATE

@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
 
-#include <qdltargument.h>
+#include <QByteArray>
+#include <QString>
+#include <QVariant>
+
+#include "qdlt/qdltargument.h"
 
 TEST(QDltArgument, constructor) {
     QDltArgument arg;
