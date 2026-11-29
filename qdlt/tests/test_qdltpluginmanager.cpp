@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
-#include "qdltplugin.h"
-#include "qdltpluginmanager.h"
+#include "qdlt/qdltplugin.h"
+#include "qdlt/qdltpluginmanager.h"
+
+#include <cstdint>
 
 TEST(QDltPluginManager, invalidationAdvancesDecodePipelineGeneration)
 {

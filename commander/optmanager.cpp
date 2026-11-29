@@ -24,6 +24,7 @@
 #include "optmanager.h"
 #include "../src/version.h"
 #include "qdltexporter.h"
+#include "dlt_export_constants.h"
 
 #include <QDebug>
 #include <QFileInfo>
@@ -69,8 +70,8 @@ OptManager::OptManager()
     convert = false;
     filter = false;
     convertionmode = e_ASCI;
-    delimiter = QDLT_DEFAULT_EXPORT_DELIMITER;
-    signature = QDLT_DEFAULT_EXPORT_SIGNATURE;
+    delimiter = qdlt::DEFAULT_EXPORT_DELIMITER;
+    signature = qdlt::DEFAULT_EXPORT_SIGNATURE;
     multifilter = false;
 }
 
@@ -118,8 +119,8 @@ void OptManager::printUsage()
     qDebug()<<" -csv\tConversion will be done in CSV format";
     qDebug()<<" -d\tConversion will NOT be done, save in dlt file format again instead";
     qDebug()<<" -dd\tConversion will NOT be done, save as decoded messages in dlt format";
-    qDebug()<<" -delimiter <character>\tThe used delimiter for CSV export (Default: "+QString(QDLT_DEFAULT_EXPORT_DELIMITER)+").";
-    qDebug()<<" -signature <string>\tThe used signature for CSV export, which columns are exported (Default: "+QString(QDLT_DEFAULT_EXPORT_SIGNATURE)+").  I=Index,T=Time,S=Timestamp,O=Count,E=Ecuid,A=Apid,C=Ctid,N=SessionId,Y=Type,U=Subtype,M=Mode,R=#Args,P=Payload";
+    qDebug()<<" -delimiter <character>\tThe used delimiter for CSV export (Default: "+QString(qdlt::DEFAULT_EXPORT_DELIMITER)+").";
+    qDebug()<<" -signature <string>\tThe used signature for CSV export, which columns are exported (Default: "+QString(qdlt::DEFAULT_EXPORT_SIGNATURE)+").  I=Index,T=Time,S=Timestamp,O=Count,E=Ecuid,A=Apid,C=Ctid,N=SessionId,Y=Type,U=Subtype,M=Mode,R=#Args,P=Payload";
     qDebug()<<" -b \"Plugin|command|param1|..|paramN\"\tExecute a plugin command before loading log file (same syntax as dlt-viewer).";
     qDebug()<<" -split <size>\t Output file size limit given in Kb, Mb or Gb (Default: infinity).";
     qDebug()<<" -multifilter\tMultifilter will generate a separate export file with the name of the filter.";

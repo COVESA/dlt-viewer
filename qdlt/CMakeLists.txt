@@ -50,6 +50,8 @@ add_library(qdlt SHARED
     qdltfilterindex.cpp
     qdltdefaultfilter.h
     qdltdefaultfilter.cpp
+    dlt_export_constants.cpp
+    dlt_export_constants.h
     qdltmessagedecoder.h
     qdltmessagedecoder.cpp
     qdltpluginmanager.h
@@ -58,6 +60,8 @@ add_library(qdlt SHARED
     qdltplugin.cpp
     searchsnapshot.h
     searchsnapshot.cpp
+    search_snapshot_manager.h
+    search_snapshot_manager.cpp
     qdltsegmentedmsg.h
     qdltsegmentedmsg.cpp
     qdltoptmanager.h
@@ -72,13 +76,18 @@ add_library(qdlt SHARED
     fieldnames.cpp
     dltmessagematcher.cpp
     dltmessagematcher.h
-    qdltlrucache.hpp
+    qdltlrucache.h
+    qdltlrucache.cpp
     export_c_rules.h
+    export_c_rules.c
     export_rules.h
+    export_rules.cpp
     qdltctrlmsg.cpp
     qdltctrlmsg.h
     plugininterface.h
+    plugininterface.cpp
     qdlt.h
+    qdlt.cpp
     qdltmsgwrapper.h
     qdltmsgwrapper.cpp
     messagestore.h
@@ -89,6 +98,7 @@ add_library(qdlt SHARED
     qdltfileprojection.cpp
     decodecacheservice.h
     decodecacheservice.cpp
+    dlt_export_constants.cpp
 )
 
 target_compile_definitions(qdlt PRIVATE
@@ -102,8 +112,12 @@ else()
 endif()
 
 target_include_directories(qdlt PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR})
+
+target_include_directories(qdlt INTERFACE
+    ${CMAKE_SOURCE_DIR}/qdlt)
 
 target_link_libraries(qdlt PUBLIC
     ${QT_PREFIX}::Core

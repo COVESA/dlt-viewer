@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include <qdltoptmanager.h>
+#include "qdlt/qdltoptmanager.h"
 
 #include <QCommandLineParser>
 
