@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        osversion: [ 15, 15-intel ]
+        osversion: [ 15, 15-intel, 26, 26-intel ]
 
     steps:
     - name: Checkout source
@@ -217,6 +217,16 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: DLTViewer-macos15-intel-qt6
+
+      - name: Download DLT macOS 26 artifacts arm64
+        uses: actions/download-artifact@v8
+        with:
+          name: DLTViewer-macos26-qt6
+
+      - name: Download DLT macOS artifacts x86
+        uses: actions/download-artifact@v8
+        with:
+          name: DLTViewer-macos26-intel-qt6
 
       - name: Download DLT Windows artifacts
         uses: actions/download-artifact@v8
