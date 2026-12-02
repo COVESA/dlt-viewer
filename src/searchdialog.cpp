@@ -23,6 +23,7 @@
 #include "qdltfile.h"
 #include "tablemodel.h"
 #include "decodecacheservice.h"
+#include "qdltsettingsmanager.h"
 
 #include <dltmessagematcher.h>
 
@@ -42,7 +43,6 @@
 
 #include <cstdint>
 #include <limits>
-#include <mutex>
 #include <utility>
 
 namespace {
@@ -95,11 +95,17 @@ struct LoadedSearchMessage
 static QThreadPool &findAllThreadPool()
 {
     static QThreadPool pool;
-    static std::once_flag configured;
-    std::call_once(configured, []() {
-        pool.setMaxThreadCount(qMax(1, qMin(4, QThread::idealThreadCount())));
-    });
     return pool;
+}
+
+static void configureFindAllThreadPool()
+{
+    QDltSettingsManager *settings = QDltSettingsManager::getInstance();
+    const bool maxThreadsEnabled = settings->maxThreadsEnabled == 1;
+    const int maxThreadCount = maxThreadsEnabled ? QThread::idealThreadCount() : 4;
+    findAllThreadPool().setMaxThreadCount(qMax(1, maxThreadCount));
+    qDebug() << "[Search] Max Threads" << (maxThreadsEnabled ? "ENABLED" : "DISABLED")
+             << "- Find All pool limit:" << findAllThreadPool().maxThreadCount();
 }
 
 // Pool-lifetime-scoped, one instance shared by every "Find All" run: pool worker
@@ -327,6 +333,7 @@ void CSearchDialog::startParallelFindAll(QRegularExpression searchTextRegExp)
     const bool dltv2Support = filePtr->getDLTv2Support();
     QDltPluginManager* pluginPtr = pluginManager;
     CDecodeCacheService* decodeCache = m_decodeCacheService;
+    configureFindAllThreadPool();
     QThreadPool *findAllPool = &findAllThreadPool();
 
     auto future = QtConcurrent::run([=]() -> std::vector<std::uint64_t> {

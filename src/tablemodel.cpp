@@ -465,8 +465,8 @@ int CTableModel::resolveGlobalIndexForRow(int row) const
                 && filterTail.front() == m_filteredProjectionCache.back())
             {
                 m_filteredProjectionCache.reserve(currentFilterSize);
-                for (auto i = std::size_t{1}; i < filterTail.size(); ++i)
-                    m_filteredProjectionCache.push_back(static_cast<int>(filterTail.at(static_cast<int>(i))));
+                for (decltype(filterTail.size()) i = 1; i < filterTail.size(); ++i)
+                    m_filteredProjectionCache.push_back(static_cast<int>(filterTail.at(i)));
                 extended = true;
             }
         }

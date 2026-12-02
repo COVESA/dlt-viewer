@@ -12,12 +12,14 @@
 #include <QFileInfo>
 #include <QFile>
 #include <QThreadPool>
+#include <QThread>
 #include <QtConcurrent/QtConcurrent>
 #include <algorithm>
 #include <vector>
 #include <limits>
 
 #include "qdltoptmanager.h"
+#include "qdltsettingsmanager.h"
 
 extern "C" {
     #include "dlt_common.h"
@@ -420,6 +422,7 @@ bool DltFileIndexer::indexFilter(QStringList filenames)
     quint64 ix = 0;
     unsigned int iPercent = 0;
     const qint64 totalSize = dltFile->size();
+    const bool maxThreadsEnabled = QDltSettingsManager::getInstance()->maxThreadsEnabled == 1;
 
     // get filter list
     filterList = dltFile->getFilterList();
@@ -461,6 +464,8 @@ bool DltFileIndexer::indexFilter(QStringList filenames)
         // loading filter index from filter is successful
         qDebug() << "Loaded filter index cache for files" << filenames;
         computeMarkerCountsFromIndex(filterList, indexFilterList);
+        qDebug() << "[Filter] Max Threads" << (maxThreadsEnabled ? "ENABLED" : "DISABLED")
+                 << "- cached results, no filter workers";
         return true;
     }
 
@@ -469,6 +474,8 @@ bool DltFileIndexer::indexFilter(QStringList filenames)
     if(totalSize == 0)
     {
         // No need to do anything here.
+        qDebug() << "[Filter] Max Threads" << (maxThreadsEnabled ? "ENABLED" : "DISABLED")
+                 << "- empty file, no filter workers";
         return true;
     }
 
@@ -480,13 +487,27 @@ bool DltFileIndexer::indexFilter(QStringList filenames)
     // get silent mode
     bool silentMode = !QDltOptManager::getInstance()->issilentMode();
 
-    const bool useIndexerThread = false;
-
     // Parallel filtering runs for modeFilter, and for modeIndexAndFilter only without active viewer plugins (thread-unsafe message ordering).
     const bool noActiveViewerPlugins = activeViewerPlugins.isEmpty();
-    // Add multithreaded check to parallel-path gate; reloadLogFile(false, false) expects synchronous execution
-    const bool useParallelFilterIndexing = parallelFilterIndexingEnabled && !useIndexerThread &&
-            (mode == modeFilter || (mode == modeIndexAndFilter && noActiveViewerPlugins));
+    const bool useParallelFilterIndexing = parallelFilterIndexingEnabled &&
+            (mode == modeFilter || (mode == modeIndexAndFilter && noActiveViewerPlugins))
+#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+            && !maxThreadsEnabled
+#endif
+            ;
+    const bool useIndexerThread = maxThreadsEnabled && !useParallelFilterIndexing;
+
+    if(useIndexerThread)
+    {
+        qDebug() << "[Filter] Max Threads ENABLED - parallel filtering unavailable, using 1 queued filter worker";
+    }
+#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+    else
+#else
+    else if(!useParallelFilterIndexing)
+#endif
+        qDebug() << "[Filter] Max Threads" << (maxThreadsEnabled ? "ENABLED" : "DISABLED")
+                 << "- sequential filter (1 worker)";
 
     if(useParallelFilterIndexing)
     {
@@ -498,7 +519,7 @@ bool DltFileIndexer::indexFilter(QStringList filenames)
             dltFile->setCacheSinglePassBypass(true);
 
         emit progress(0);
-        const bool finishedWithoutCancel = indexFilterParallel(start, end, filterList, silentMode);
+        const bool finishedWithoutCancel = indexFilterParallel(start, end, filterList, silentMode, maxThreadsEnabled);
 
         if(dltFile)
             dltFile->setCacheSinglePassBypass(false);
@@ -596,9 +617,6 @@ bool DltFileIndexer::indexFilter(QStringList filenames)
         }
     }
 
-    // update performance counter
-    //msecsFilterCounter = time.elapsed();
-
     // use sorted values if sort by time enabled
     if(sortByTimeEnabled || sortByTimestampEnabled)
         indexFilterList = QVector<qint64>::fromList(indexFilterListSorted.values());
@@ -631,7 +649,7 @@ struct FilterChunkResult
 
 } // namespace
 
-bool DltFileIndexer::indexFilterParallel(quint64 start, quint64 end, QDltFilterList &filterList, bool silentMode)
+bool DltFileIndexer::indexFilterParallel(quint64 start, quint64 end, QDltFilterList &filterList, bool silentMode, bool maxThreadsEnabled)
 {
     const qint64 rangeStart = static_cast<qint64>(start);
     const qint64 rangeEnd = static_cast<qint64>(end);
@@ -640,8 +658,17 @@ bool DltFileIndexer::indexFilterParallel(quint64 start, quint64 end, QDltFilterL
     if(total <= 0)
         return true;
 
-    // Same chunk-sizing formula as searchdialog.cpp's "Find All" (proven parallel precedent).
+    // Keep the default pool unchanged for other operations.
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    QThreadPool filterPool;
+    filterPool.setMaxThreadCount(maxThreadsEnabled ? qMax(1, QThread::idealThreadCount()) : 4);
+    QThreadPool *pool = &filterPool;
+    qDebug() << "[Filter] Max Threads" << (maxThreadsEnabled ? "ENABLED" : "DISABLED")
+             << "- parallel filter pool limit:" << pool->maxThreadCount();
+#else
+    Q_UNUSED(maxThreadsEnabled);
     QThreadPool *pool = QThreadPool::globalInstance();
+#endif
     const int workerCount = qMax(1, pool->maxThreadCount());
     const qint64 maxChunkSize = 20000;
     const qint64 chunkCount = qMax<qint64>(1, qMax(qMin<qint64>(total, workerCount),
@@ -719,9 +746,8 @@ bool DltFileIndexer::indexFilterParallel(quint64 start, quint64 end, QDltFilterL
     };
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-    // pool is always QThreadPool::globalInstance(), so omit it: the explicit-pool overload of blockingMappedReduced() is Qt6-only and breaks the Qt5 build.
     FilterChunkResult merged = QtConcurrent::blockingMappedReduced<FilterChunkResult>(
-                chunks, mapChunk, reduceResults,
+                pool, chunks, mapChunk, reduceResults,
                 QtConcurrent::OrderedReduce | QtConcurrent::SequentialReduce);
 #else
     // Qt5's QtConcurrent::blockingMappedReduced() requires a legacy result_type typedef that a C++ lambda doesn't provide, so chunks run sequentially here instead.
@@ -880,8 +906,7 @@ bool DltFileIndexer::indexDefaultFilter()
 
     if(useDefaultFilterThread)
     {
-        defaultFilterThread.setPriority(QThread::NormalPriority);
-        defaultFilterThread.start();
+        defaultFilterThread.start(QThread::NormalPriority);
     }
 
     /* run through the whole open file */
@@ -1024,6 +1049,9 @@ void DltFileIndexer::run()
     else if(mode == modeNone)
     {
         // only update view
+        qDebug() << "[Filter] Max Threads"
+                 << (QDltSettingsManager::getInstance()->maxThreadsEnabled == 1 ? "ENABLED" : "DISABLED")
+                 << "- filtering disabled, no filter workers";
         emit(finishIndex());
     }
 
@@ -1055,6 +1083,9 @@ void DltFileIndexer::run()
         else
         {
             // No active filtering rules during live re-filter -> avoid full CFI pass.
+            qDebug() << "[Filter] Max Threads"
+                     << (QDltSettingsManager::getInstance()->maxThreadsEnabled == 1 ? "ENABLED" : "DISABLED")
+                     << "- no active positive or negative filters, no filter workers";
             indexFilterList.clear();
             indexFilterListSorted.clear();
             getLogInfoList.clear();

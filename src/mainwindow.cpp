@@ -47,7 +47,6 @@
 #include <QNetworkInterface>
 #include <QSortFilterProxyModel>
 #include <QDesktopServices>
-#include <QProcess>
 #include <QStyleFactory>
 #include <QTextStream>
 #include <QTemporaryFile>
@@ -2957,8 +2956,7 @@ void MainWindow::reloadLogFile(bool update, bool multithreaded)
     if(multithreaded == true)
      {
         //qDebug() << "Run indexer multi thread" << __FILE__ << __LINE__;
-          dltIndexer->setPriority(QThread::NormalPriority);
-        dltIndexer->start();
+        dltIndexer->start(QThread::NormalPriority);
      }
     else
      {
@@ -2996,8 +2994,7 @@ void MainWindow::reloadLogFileDefaultFilter()
     }
 
     // start indexing
-    dltIndexer->setPriority(QThread::NormalPriority);
-    dltIndexer->start();
+    dltIndexer->start(QThread::NormalPriority);
 }
 
 void MainWindow::applySettings()
