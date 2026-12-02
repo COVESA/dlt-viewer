@@ -424,6 +424,14 @@ void SettingsDialog::writeDlg()
 
     ui->comboBoxTheme->setCurrentIndex(static_cast<int>(settings->themeSelectionSettings));
 
+    /* Max Threads */
+    ui->checkBoxMaxThreads->setChecked(settings->maxThreadsEnabled == 1 ? true : false);
+    if (settings->maxThreadsEnabled == 1) {
+        qDebug() << "[Settings] Max Threads for Search/Filter: ENABLED";
+    } else {
+        qDebug() << "[Settings] Max Threads for Search/Filter: DISABLED";
+    }
+
     /* Importer */
     ui->lineEditImporterPcapPorts->setText(settings->importerPcapPorts);
 
@@ -520,6 +528,14 @@ void SettingsDialog::readDlg()
     auto prevUISettings = settings->themeSelectionSettings;
     settings->themeSelectionSettings = static_cast<QDltSettingsManager::UI_Colour>(ui->comboBoxTheme->currentIndex());
     settings->filterCloseBehaviour = ui->comboBoxFilterCloseBehaviour->currentIndex();
+
+    /* Max Threads */
+    settings->maxThreadsEnabled = (ui->checkBoxMaxThreads->isChecked() == true ? 1 : 0);
+    if (settings->maxThreadsEnabled == 1) {
+        qDebug() << "[Settings] Max Threads for Search/Filter: ENABLED (Saved)";
+    } else {
+        qDebug() << "[Settings] Max Threads for Search/Filter: DISABLED (Saved)";
+    }
 
     /* Importer */
     settings->importerPcapPorts = ui->lineEditImporterPcapPorts->text();

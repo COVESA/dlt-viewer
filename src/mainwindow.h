@@ -106,8 +106,9 @@ namespace ToolbarPosition {
 extern "C"
 {
 #include "dlt_common.h"
-#include "qdltimporter.h"
 }
+
+#include "qdltimporter.h"
 
 namespace Ui {
     class MainWindow;
