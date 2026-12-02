@@ -4877,6 +4877,8 @@ void MainWindow::read(EcuItem* ecuitem)
                         }
                         else
                         {
+                            qDebug() << "Failed to parse UDP DLT message from ECU" << ecuitem->id
+                                     << "with size" << sizeMsg;
                         }
                     }
                     else
@@ -5354,6 +5356,9 @@ void MainWindow::controlMessage_ReceiveControlMessage(EcuItem *ecuitem, const QD
                         },
                         [&](const qdlt::msg::payload::SetLogLevel& payload) {
                             if(payload.status != 0) {
+                                ErrorMessage(QMessageBox::Warning, QString("DLT Viewer"),
+                                             QString("ECU \"%1\" rejected the set log level request (status %2).")
+                                                 .arg(ecuitem->id).arg(payload.status));
                             }
                         },
                         [](const qdlt::msg::payload::Uninteresting& payload) {
