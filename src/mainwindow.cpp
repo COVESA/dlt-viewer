@@ -975,6 +975,7 @@ void MainWindow::initFileHandling()
             /* Create temp file */
             QString fn = DltFileUtils::createTempFile(DltFileUtils::getTempPath(QDltOptManager::getInstance()->issilentMode()), QDltOptManager::getInstance()->issilentMode());
             outputfile.setFileName(fn);
+            setActiveLog(QStringList(fn));
             outputfileIsTemporary = true;
             outputfileIsFromCLI = false;
 
@@ -1321,6 +1322,7 @@ void MainWindow::onNewTriggered(QString fileName)
 
     // create new file; truncate if already exist
     outputfile.setFileName(fileName);
+    setActiveLog(QStringList(fileName));
     outputfileIsTemporary = false;
     outputfileIsFromCLI = false;
     setCurrentFile(fileName);
@@ -1380,27 +1382,11 @@ void MainWindow::on_action_menuFile_Open_triggered()
     }
     else if(dltFileNames.isEmpty()&&!pcapFileNames.isEmpty()&&mf4FileNames.isEmpty())
     {
-        on_action_menuFile_Clear_triggered();
-        QDltImporter *importerThread = new QDltImporter(&outputfile,pcapFileNames);
-        importerThread->setPcapPorts(settings->importerPcapPorts);
-        connect(importerThread, &QDltImporter::progress,    this, &MainWindow::progress);
-        connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-        connect(importerThread, &QDltImporter::finished,    importerThread, &QObject::deleteLater);
-        statusProgressBar->show();
-        importerThread->setPriority(QThread::LowPriority);
-        importerThread->start();
+        startImport(pcapFileNames, true);
     }
     else if(dltFileNames.isEmpty()&&pcapFileNames.isEmpty()&&!mf4FileNames.isEmpty())
     {
-        on_action_menuFile_Clear_triggered();
-        QDltImporter *importerThread = new QDltImporter(&outputfile,mf4FileNames);
-        importerThread->setPcapPorts(settings->importerPcapPorts);
-        connect(importerThread, &QDltImporter::progress,    this, &MainWindow::progress);
-        connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-        connect(importerThread, &QDltImporter::finished,    importerThread, &QObject::deleteLater);
-        statusProgressBar->show();
-        importerThread->setPriority(QThread::LowPriority);
-        importerThread->start();
+        startImport(mf4FileNames, true);
     }
     else
     {
@@ -1463,7 +1449,7 @@ bool MainWindow::openDltFile(QStringList fileNames)
         qDebug() << "Open filename error in " << __FILE__ << __LINE__;
         return false;
     }
-    outputFilePath = fileNames;
+    setActiveLog(fileNames);
     /* Color of the scrollbar when dark mode is enabled */
     if (QDltSettingsManager::UI_Colour::UI_Dark == QDltSettingsManager::getInstance()->uiColour)
     {
@@ -1781,14 +1767,7 @@ void MainWindow::on_actionAppend_triggered()
     }
     if(!importFilenames.isEmpty())
     {
-        QDltImporter *importerThread = new QDltImporter(&outputfile,importFilenames);
-        importerThread->setPcapPorts(settings->importerPcapPorts);
-        connect(importerThread, &QDltImporter::progress,    this, &MainWindow::progress);
-        connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-        connect(importerThread, &QDltImporter::finished,    importerThread, &QObject::deleteLater);
-        statusProgressBar->show();
-        importerThread->setPriority(QThread::LowPriority);
-        importerThread->start();
+        startImport(importFilenames, false);
     }
 }
 
@@ -2309,6 +2288,20 @@ void MainWindow::on_actionSplitDLTFile_triggered(){
         return;
     }
 
+    // Content always comes from outputfile (the last opened file or the imported log); name the chunks accordingly
+    QStringList splitNames = outputFilePath;
+    if (importSourceNames.isEmpty() && !outputFilePath.isEmpty()) {
+        if (outputFilePath.size() > 1) {
+            const auto answer = QMessageBox::question(this, QString("DLT Viewer"),
+                QString("Several files are open. Only the last one can be split:\n%1\n\nContinue?")
+                    .arg(QDir::toNativeSeparators(outputFilePath.last())),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+            if (answer != QMessageBox::Yes)
+                return;
+        }
+        splitNames = QStringList(outputFilePath.last());
+    }
+
     if (!outputfile.open(QIODevice::ReadOnly)) {
         QMessageBox::warning(this, QString("DLT Viewer"),
                              QString("No DLT file opened"));
@@ -2316,7 +2309,7 @@ void MainWindow::on_actionSplitDLTFile_triggered(){
     }
     FileSpliting *splitFile = new FileSpliting(this);
     splitFile->setFile(&outputfile);
-    splitFile->splitDLTFile_triggered(outputFilePath);
+    splitFile->splitDLTFile_triggered(splitNames);
 
     // Ensure split flow never leaves the output file in ReadOnly mode.
     if (outputfile.isOpen()) {
@@ -2330,11 +2323,13 @@ void MainWindow::on_action_menuFile_SaveAs_triggered()
 
     QFileDialog dialog(this);
     QStringList filters;
-    filters << "DLT Files (*.dlt)" <<"All files (*.*)";
+    filters << "DLT Files (*.dlt)" << "MF4 Files (*.mf4)" << "All files (*.*)";
     dialog.setAcceptMode(QFileDialog::AcceptSave);
-    dialog.setDefaultSuffix("dlt");
     dialog.setDirectory(workingDirectory.getDltDirectory());
     dialog.setNameFilters(filters);
+    // preselect the MF4 type when the log was imported from MF4 files
+    if(!importSourceNames.isEmpty() && importSourceNames.last().endsWith(".mf4", Qt::CaseInsensitive))
+        dialog.selectNameFilter(filters.at(1));
     dialog.setWindowTitle("Save DLT Log file");
     dialog.exec();
     if(dialog.result() != QFileDialog::Accepted ||
@@ -2349,6 +2344,10 @@ void MainWindow::on_action_menuFile_SaveAs_triggered()
     {
         return;
     }
+
+    // add the extension of the selected file type if the user typed none
+    if(QFileInfo(fileName).suffix().isEmpty() && !dialog.selectedNameFilter().startsWith("All"))
+        fileName += dialog.selectedNameFilter().startsWith("MF4") ? ".mf4" : ".dlt";
 
     onSaveAsTriggered(fileName);
 }
@@ -2402,6 +2401,7 @@ void MainWindow::onSaveAsTriggered(QString fileName)
     }
 
     outputfile.setFileName(fileName);
+    setActiveLog(QStringList(fileName));
     outputfileIsTemporary = false;
     outputfileIsFromCLI = false;
     setCurrentFile(fileName);
@@ -2420,9 +2420,17 @@ void MainWindow::onSaveAsTriggered(QString fileName)
 }
 
 /* this one is called when clicking at the broom sign */
-void MainWindow::on_action_menuFile_Clear_triggered()
+bool MainWindow::on_action_menuFile_Clear_triggered()
 {
     //qDebug() << "MainWindow::on_action_menuFile_Clear_triggered()" << outputfile.fileName() << __FILE__ <<  __LINE__;
+    if(isImportRunning())
+    {
+        // the importer thread writes to outputfile; switching it now would corrupt the log
+        QMessageBox::warning(this, QString("DLT Viewer"),
+                             QString("An import is still running. Please wait until it has finished."));
+        return false;
+    }
+
     dltIndexer->stop(); // in case an indexer thread is running right now we need to stop it
 
     QString fn = DltFileUtils::createTempFile(DltFileUtils::getTempPath(QDltOptManager::getInstance()->issilentMode()), QDltOptManager::getInstance()->issilentMode());
@@ -2431,7 +2439,7 @@ void MainWindow::on_action_menuFile_Clear_triggered()
         /* Something went horribly wrong with file name creation
          * There's nothing we can do at this point */
         qDebug() << "Error creating new tmp file !" << __LINE__ << __FILE__;
-        return;
+        return false;
     }
 
     // reset / clear file indexes
@@ -2460,6 +2468,7 @@ void MainWindow::on_action_menuFile_Clear_triggered()
     }
 
     outputfile.setFileName(fn);
+    setActiveLog(QStringList(fn));
     totalBytesRcvd = 0; // reset receive counter too
     totalSyncFoundRcvd = 0; // reset sync counter too
     totalByteErrorsRcvd = 0; // reset receive byte error too
@@ -2484,6 +2493,7 @@ void MainWindow::on_action_menuFile_Clear_triggered()
                               QString("Cannot open log file \"%1\"\n%2")
                               .arg(fn)
                               .arg(outputfile.errorString()));
+        return false;
     }
 
     if(( true == outputfileIsTemporary ) && !settings->tempSaveOnClear && (false == outputfileIsFromCLI))
@@ -2500,7 +2510,7 @@ void MainWindow::on_action_menuFile_Clear_triggered()
     }
     outputfileIsTemporary = true;
     outputfileIsFromCLI = false;
-    return;
+    return true;
 }
 
 void MainWindow::populateEcusTree(EcuTree&& ecuTree)
@@ -2908,18 +2918,9 @@ void MainWindow::reloadLogFile(bool update, bool multithreaded)
     statusProgressBar->show();
 
     // set name of opened log file in status bar
-    QFontMetrics fm = QFontMetrics(statusFilename->font());
-    QString name = outputfile.fileName();
-
-    if ( true == isDltFileReadOnly )
-    {
-	name += " (ReadOnly)";
-    }
-
     statusFilename->setMinimumWidth(1); // this is the rollback of the workaround for first call
                                         // with value "1" the window can be reduced in width
-    statusFilename->setText(fm.elidedText(name, Qt::ElideLeft, statusFilename->width()));
-    statusFilename->setToolTip(name);
+    updateStatusFilename();
 
     // enable plugins/filters
     pluginsEnabled = QDltSettingsManager::getInstance()->value("startup/pluginsEnabled", true).toBool();
@@ -3986,22 +3987,7 @@ void MainWindow::on_configWidget_customContextMenuRequested(QPoint pos)
 void MainWindow::on_tabExplore_fileOpenRequested(const QString &path)
 {
     qDebug() << "on_tabExplore_fileOpenRequested" << path;
-    if (path.endsWith(".dlt", Qt::CaseInsensitive)) {
-        onOpenTriggered(QStringList() << path);
-    } else if (path.endsWith(".pcap", Qt::CaseInsensitive) || path.endsWith(".mf4", Qt::CaseInsensitive)) {
-        on_action_menuFile_Clear_triggered();
-        QDltImporter* importerThread = new QDltImporter(&outputfile, path);
-        importerThread->setPcapPorts(settings->importerPcapPorts);
-        connect(importerThread, &QDltImporter::progress, this, &MainWindow::progress);
-        connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-        connect(importerThread, &QDltImporter::finished, importerThread, &QObject::deleteLater);
-        statusProgressBar->show();
-        importerThread->setPriority(QThread::LowPriority);
-        importerThread->start();
-    } else if (path.endsWith(".dlf", Qt::CaseInsensitive)) {
-        openDlfFile(path, true);
-        reloadLogFile();
-    }
+    openSupportedFile(path);
 }
 
 void MainWindow::on_tabExplore_fileAppendRequested(const QString& path) {
@@ -4011,14 +3997,7 @@ void MainWindow::on_tabExplore_fileAppendRequested(const QString& path) {
         appendDltFile(path);
     else if (path.endsWith(".pcap", Qt::CaseInsensitive) ||
              path.endsWith(".mf4", Qt::CaseInsensitive)) {
-        QDltImporter* importerThread = new QDltImporter(&outputfile, path);
-        importerThread->setPcapPorts(settings->importerPcapPorts);
-        connect(importerThread, &QDltImporter::progress, this, &MainWindow::progress);
-        connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-        connect(importerThread, &QDltImporter::finished, importerThread, &QObject::deleteLater);
-        statusProgressBar->show();
-        importerThread->setPriority(QThread::LowPriority);
-        importerThread->start();
+        startImport(QStringList() << path, false);
     } else if (path.endsWith(".dlf", Qt::CaseInsensitive))
         openDlfFile(path, false);
 }
@@ -4043,14 +4022,7 @@ void MainWindow::on_tabExplore_filesAppendRequest(const QStringList& paths) {
     }
 
     if (!importFilenames.isEmpty()) {
-        QDltImporter *importerThread = new QDltImporter(&outputfile,importFilenames);
-        importerThread->setPcapPorts(settings->importerPcapPorts);
-        connect(importerThread, &QDltImporter::progress, this, &MainWindow::progress);
-        connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-        connect(importerThread, &QDltImporter::finished, importerThread, &QObject::deleteLater);
-        statusProgressBar->show();
-        importerThread->setPriority(QThread::LowPriority);
-        importerThread->start();
+        startImport(importFilenames, false);
     }
 }
 
@@ -5034,6 +5006,7 @@ void MainWindow::SplitTriggered(QString fileName)
 
     // create new file; truncate if already exist
     outputfile.setFileName(fileName);
+    setActiveLog(QStringList(fileName));
     setCurrentFile(fileName);
 
     outputfileIsTemporary = false;
@@ -8233,15 +8206,7 @@ void MainWindow::dropEvent(QDropEvent *event)
         }
         if(!importFilenames.isEmpty())
         {
-            on_action_menuFile_Clear_triggered();
-            QDltImporter *importerThread = new QDltImporter(&outputfile,importFilenames);
-            importerThread->setPcapPorts(settings->importerPcapPorts);
-            connect(importerThread, &QDltImporter::progress,    this, &MainWindow::progress);
-            connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-            connect(importerThread, &QDltImporter::finished,    importerThread, &QObject::deleteLater);
-            statusProgressBar->show();
-            importerThread->setPriority(QThread::LowPriority);
-            importerThread->start();
+            startImport(importFilenames, true);
         }
         if(!filenames.isEmpty())
         {
@@ -9019,44 +8984,69 @@ void MainWindow::indexStart()
 
 void MainWindow::openSupportedFile(const QString& path)
 {
-    static const QStringList ext = QStringList() << ".dlt" << ".dlf" << ".dlp" << ".pcap" << ".mf4";
+    const QString suffix = QFileInfo(path).suffix().toLower();
 
-    auto result = std::find_if(ext.begin(), ext.end(),
-                               [&path](const QString& el) { return path.toLower().endsWith(el); });
-    switch (result - ext.begin()) {
-    case 0: /* this represents index in "ext" list */
-        openDltFile(QStringList() << path);
-        outputfileIsTemporary = false;
-        break;
-    case 1:
+    if (suffix == "dlt") {
+        onOpenTriggered(QStringList() << path);
+    } else if (suffix == "dlf") {
         openDlfFile(path, true);
-        break;
-    case 2:
+        reloadLogFile();
+    } else if (suffix == "dlp") {
         openDlpFile(path);
-        break;
-    case 3: {
-        QDltImporter* importerThread = new QDltImporter(&outputfile, path);
-        importerThread->setPcapPorts(settings->importerPcapPorts);
-        connect(importerThread, &QDltImporter::progress, this, &MainWindow::progress);
-        connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-        connect(importerThread, &QDltImporter::finished, importerThread, &QObject::deleteLater);
-        statusProgressBar->show();
-        importerThread->setPriority(QThread::LowPriority);
-        importerThread->start();
-    } break;
-    case 4: {
-        QDltImporter* importerThread = new QDltImporter(&outputfile, path);
-        importerThread->setPcapPorts(settings->importerPcapPorts);
-        connect(importerThread, &QDltImporter::progress, this, &MainWindow::progress);
-        connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-        connect(importerThread, &QDltImporter::finished, importerThread, &QObject::deleteLater);
-        statusProgressBar->show();
-        importerThread->setPriority(QThread::LowPriority);
-        importerThread->start();
-    } break;
-    default:
-        break;
+    } else if (suffix == "pcap" || suffix == "mf4") {
+        startImport(QStringList() << path, true);
     }
+}
+
+void MainWindow::setActiveLog(const QStringList &files)
+{
+    outputFilePath = files;
+    importSourceNames.clear();
+    importPendingNames.clear();
+}
+
+void MainWindow::updateStatusFilename()
+{
+    QStringList sources = importSourceNames;
+    if (isImportRunning())
+        sources += importPendingNames;
+
+    QString name = (outputfileIsTemporary && !sources.isEmpty())
+                       ? QDir::toNativeSeparators(sources.join(", "))
+                       : outputfile.fileName();
+
+    if ( true == isDltFileReadOnly )
+    {
+        name += " (ReadOnly)";
+    }
+
+    const QFontMetrics fm(statusFilename->font());
+    statusFilename->setText(fm.elidedText(name, Qt::ElideLeft, statusFilename->width()));
+    statusFilename->setToolTip(name);
+}
+
+void MainWindow::startImport(const QStringList &files, bool clear)
+{
+    if (isImportRunning()) {
+        QMessageBox::warning(this, QString("DLT Viewer"),
+                             QString("An import is still running. Please wait until it has finished."));
+        return;
+    }
+    if (clear && !on_action_menuFile_Clear_triggered()) {
+        return; // never import into the currently open log
+    }
+    importPendingNames = files;
+
+    QDltImporter *importerThread = new QDltImporter(&outputfile, files);
+    m_importer = importerThread;
+    importerThread->setPcapPorts(settings->importerPcapPorts);
+    connect(importerThread, &QDltImporter::progress,    this, &MainWindow::progress);
+    connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
+    connect(importerThread, &QDltImporter::finished,    importerThread, &QObject::deleteLater);
+    statusProgressBar->show();
+    importerThread->setPriority(QThread::LowPriority);
+    importerThread->start();
+    updateStatusFilename();
 }
 
 void MainWindow::on_checkBoxFilterRange_stateChanged(int arg1)
@@ -9079,8 +9069,26 @@ void MainWindow::on_lineEditFilterEnd_textChanged(const QString &arg1)
     applyConfigEnabled(true);
 }
 
-void MainWindow::handleImportResults(const QString &)
+void MainWindow::handleImportResults(const QString &importedFiles)
 {
+    // the importer reports the files that actually produced data, one per line
+    const QStringList imported = importedFiles.split('\n', Qt::SkipEmptyParts);
+    QStringList failed;
+    for (const QString &file : std::as_const(importPendingNames)) {
+        if (!imported.contains(file))
+            failed << QDir::toNativeSeparators(file);
+    }
+    importPendingNames.clear();
+
+    if (outputfileIsTemporary && !imported.isEmpty()) {
+        importSourceNames += imported;
+        outputFilePath = importSourceNames;
+    }
+    if (!failed.isEmpty()) {
+        QMessageBox::warning(this, QString("DLT Viewer"),
+                             QString("No data could be imported from:\n%1").arg(failed.join("\n")));
+    }
+
     statusProgressBar->hide();
     reloadLogFile();
 }

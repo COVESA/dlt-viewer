@@ -106,6 +106,7 @@ namespace ToolbarPosition {
 extern "C"
 {
 #include "dlt_common.h"
+#include "qdltimporter.h"
 }
 
 namespace Ui {
@@ -426,6 +427,14 @@ private:
 
     //File Splitting Settings
     QStringList outputFilePath;
+    /* original PCAP/MF4 files shown in the status bar instead of the temporary DLT file */
+    QStringList importSourceNames;
+    QStringList importPendingNames; // files of the running import, committed to importSourceNames only on success
+    void setActiveLog(const QStringList &files);
+    void updateStatusFilename();
+    QPointer<QDltImporter> m_importer; // running import thread, if any
+    bool isImportRunning() const { return m_importer && m_importer->isRunning(); }
+    void startImport(const QStringList &files, bool clear);
 
 
 
@@ -499,7 +508,7 @@ public slots:
     void SplitTriggered(QString fileName);
     void onOpenTriggered(QStringList filenames);
     void onSaveAsTriggered(QString fileName);
-    void on_action_menuFile_Clear_triggered();
+    bool on_action_menuFile_Clear_triggered();
     void on_action_menuFile_Quit_triggered();
     void on_actionFindNext();
     void mark_unmark_lines();

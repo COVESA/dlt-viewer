@@ -16,7 +16,7 @@ extern "C" {
 
 #include <chrono>
 #include <time.h>
-
+#include <QFileInfo>
 QDltImporter::QDltImporter(QFile *outputfile, QStringList fileNames, QObject *parent) :
     QThread(parent)
 {
@@ -234,10 +234,15 @@ void QDltImporter::run()
     QString result;
     for ( const auto& i : fileNames )
     {
+        const qint64 sizeBefore = QFileInfo(outputfile->fileName()).size();
         if(i.endsWith(".mf4",Qt::CaseInsensitive))
             dltIpcFromMF4(i);
         else if (i.endsWith(".pcap",Qt::CaseInsensitive))
             dltIpcFromPCAP(i);
+
+        // report only the files that added data to the output
+        if(QFileInfo(outputfile->fileName()).size() > sizeBefore)
+            result += i + '\n';
     }
     emit resultReady(result);
 }
@@ -362,6 +367,21 @@ void QDltImporter::dltIpcFromMF4(QString fileName)
     if(!outputfile->open(QIODevice::WriteOnly|QIODevice::Append))
     {
         qDebug() << "Failed opening WriteOnly" << outputfile->fileName();
+    }
+
+    // Files written by Split/Save As for an imported MF4 keep the .mf4 extension but already contain DLT records
+    if(inputfile.peek(4) == QByteArray("DLT\x01", 4))
+    {
+        qDebug() << "fromMF4:" << fileName << "already contains DLT data, copying";
+        while(!inputfile.atEnd())
+        {
+            const QByteArray chunk = inputfile.read(1024*1024);
+            if(chunk.isEmpty() || outputfile->write(chunk) != chunk.size())
+                break;
+        }
+        inputfile.close();
+        outputfile->close();
+        return;
     }
 
     int progressCounter = 1;
