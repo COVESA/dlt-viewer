@@ -6,6 +6,7 @@
 #include <QDialog>
 #include <QFileDialog>
 #include <QProgressDialog>
+#include <QRegularExpression>
 #include <qboxlayout.h>
 #include <qlabel.h>
 #include <qlineedit.h>
@@ -132,11 +133,33 @@ void FileSpliting::splitOutputFile(QStringList filePath,qint64 maxChunkSizeBytes
 
     QFileInfo fileInfo(fullPath);
     QString baseName = fileInfo.completeBaseName();
-    QString extension = fileInfo.completeSuffix();
+    QString extension = fileInfo.completeSuffix(); // keep the source type (.dlt, .mf4, ...)
+    if (extension.isEmpty())
+        extension = "dlt";
 
+    // Escape glob characters of the base name and only match "<base>_<number>.<ext>" so unrelated files are never deleted
+    QString escapedBase = baseName;
+    escapedBase.replace(QRegularExpression("([*?\\[\\]])"), "[\\1]");
     QDir dir(destinationFolder);
-    QString pattern = QString("%1_%2.%3").arg(baseName).arg("*").arg(extension);
-    QStringList oldFiles = dir.entryList(QStringList() << pattern, QDir::Files);
+    const QRegularExpression splitNameRe(QString("^%1_\\d+\\.%2$")
+                                             .arg(QRegularExpression::escape(baseName), QRegularExpression::escape(extension)));
+    const QString pattern = QString("%1_*.%2").arg(escapedBase, extension);
+    const QString sourceCanonical = QFileInfo(m_file->fileName()).canonicalFilePath();
+    QStringList oldFiles;
+    for (const QString &file : dir.entryList(QStringList() << pattern, QDir::Files)) {
+        if (splitNameRe.match(file).hasMatch() && QFileInfo(dir.filePath(file)).canonicalFilePath() != sourceCanonical)
+            oldFiles << file;
+    }
+    if (!oldFiles.isEmpty()) {
+        const auto answer = QMessageBox::question(this, "DLT Viewer",
+            QString("%1 existing split file(s) matching \"%2_<n>.%3\" in the destination folder will be deleted. Continue?")
+                .arg(oldFiles.size()).arg(baseName, extension),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes) {
+            m_file->close();
+            return;
+        }
+    }
     for (const QString &file : oldFiles) {
         QString fullFilePath = dir.filePath(file);
         if (QFile::remove(fullFilePath)) {
@@ -162,31 +185,51 @@ void FileSpliting::splitOutputFile(QStringList filePath,qint64 maxChunkSizeBytes
         QApplication::processEvents();
 
            // Reset to start
-    m_file->seek(0);
+    if (!m_file->seek(0)) {
+        progressDialog.close();
+        QMessageBox::warning(this, "DLT Viewer", "Split failed: cannot read the log file.");
+        m_file->close();
+        return;
+    }
+
+    static const QByteArray storageMagic("DLT\x01", 4);
+    static const int storageHeaderSize = static_cast<int>(sizeof(DltStorageHeader));
+    // Logs created in stream input mode contain no storage headers
+    const bool hasStorageHeader = (m_file->peek(storageMagic.size()) == storageMagic);
+    QString errorText;
 
     while (!m_file->atEnd()) {
-        // Read DLT standard header (first 4 bytes)
+        const qint64 messageStart = m_file->pos();
+        QByteArray storage;
+        if (hasStorageHeader) {
+            // Each record: storage header, then the standard header whose bytes 2-3 hold the big-endian message length
+            storage = m_file->read(storageHeaderSize);
+            if (storage.size() < storageHeaderSize || !storage.startsWith(storageMagic)) {
+                errorText = QString("Invalid or incomplete storage header at byte offset %1.").arg(messageStart);
+                break;
+            }
+        }
+
         QByteArray header = m_file->read(4);
-        processedBytes += header.size();
         if (header.size() < 4) {
-            qDebug() << "Reached EOF while reading header.";
+            errorText = QString("Incomplete message header at byte offset %1.").arg(messageStart);
             break;
         }
 
-        // Extract payload length from bytes 2 and 3
-        quint16 payloadLen = ((quint8)header[2] << 8) | (quint8)header[3];
-        quint32 msgLen = payloadLen + 4;  // total = header + payload
-
-        // Check if enough bytes remain in file
-        if (m_file->bytesAvailable() < (msgLen - 4)) {
-            qWarning() << "Unexpected EOF: file ends before message fully read.";
+        const int stdLen = (static_cast<quint8>(header[2]) << 8) | static_cast<quint8>(header[3]);
+        if (stdLen < 4) {
+            errorText = QString("Invalid message length at byte offset %1.").arg(messageStart);
             break;
         }
 
-        // Read payload
-        QByteArray payload = m_file->read(msgLen - 4);
-        processedBytes += payload.size();
-        QByteArray completeMessage = header + payload;
+        if (m_file->bytesAvailable() < static_cast<qint64>(stdLen - 4)) {
+            errorText = QString("File ends in the middle of the message at byte offset %1.").arg(messageStart);
+            break;
+        }
+
+        QByteArray payload = m_file->read(stdLen - 4);
+        QByteArray completeMessage = storage + header + payload;
+        processedBytes += completeMessage.size();
 
                // Check if adding this message exceeds current chunk size
         if (accumulatedSize + completeMessage.size() > maxChunkSizeBytes && !buffer.isEmpty()) {
@@ -204,6 +247,8 @@ void FileSpliting::splitOutputFile(QStringList filePath,qint64 maxChunkSizeBytes
                 qDebug() << "Written split:" << QDir::toNativeSeparators(outputFileName);
             } else {
                 qWarning() << "Failed to create" << outputFileName;
+                errorText = QString("Cannot create file %1.").arg(QDir::toNativeSeparators(outputFileName));
+                buffer.clear();
                 break;
             }
 
@@ -236,10 +281,21 @@ void FileSpliting::splitOutputFile(QStringList filePath,qint64 maxChunkSizeBytes
             output.write(buffer);
             output.close();
             qDebug() << "Written last split:" << QDir::toNativeSeparators(outputFileName);
+        } else if (errorText.isEmpty()) {
+            errorText = QString("Cannot create file %1.").arg(QDir::toNativeSeparators(outputFileName));
         }
     }
 
     progressDialog.setValue(100);
+    progressDialog.close();
+
+    if (!errorText.isEmpty()) {
+        QMessageBox::warning(this, "DLT Viewer",
+                             QString("Split incomplete: %1\n%2 of %3 bytes were processed.")
+                                 .arg(errorText).arg(processedBytes).arg(totalBytes));
+    } else if (fileIndex == 1) {
+        QMessageBox::warning(this, "DLT Viewer", "Split produced no files: no DLT messages found.");
+    }
 
     m_file->close();
 }
