@@ -8,20 +8,27 @@ FilterTreeWidget::FilterTreeWidget(QObject *parent) :
 {
 }
 
+bool FilterTreeWidget::wouldNestGroups(const QDropEvent *event) const
+{
+    // dragging a FilterGroupItem onto another FilterGroupItem is not allowed
+    QTreeWidgetItem *target = itemAt(event->pos());
+    if(!target || target->type() != filtergroup_type)
+        return false;
+
+    for(auto *dragged : selectedItems())
+    {
+        if(dragged->type() == filtergroup_type)
+            return true;
+    }
+    return false;
+}
+
 void FilterTreeWidget::dragMoveEvent(QDragMoveEvent *event)
 {
-    // block dragging a FilterGroupItem onto another FilterGroupItem
-    QTreeWidgetItem *target = itemAt(event->pos());
-    if(target && target->type() == filtergroup_type)
+    if(wouldNestGroups(event))
     {
-        for(auto *dragged : selectedItems())
-        {
-            if(dragged->type() == filtergroup_type)
-            {
-                event->ignore();
-                return;
-            }
-        }
+        event->ignore();
+        return;
     }
     event->accept();
 }
@@ -29,17 +36,10 @@ void FilterTreeWidget::dragMoveEvent(QDragMoveEvent *event)
 void FilterTreeWidget::dropEvent(QDropEvent *event)
 {
     // block group-into-group nesting before Qt processes the drop
-    QTreeWidgetItem *target = itemAt(event->pos());
-    if(target && target->type() == filtergroup_type)
+    if(wouldNestGroups(event))
     {
-        for(auto *dragged : selectedItems())
-        {
-            if(dragged->type() == filtergroup_type)
-            {
-                event->ignore();
-                return;
-            }
-        }
+        event->ignore();
+        return;
     }
 
     QStringList types = event->mimeData()->formats();

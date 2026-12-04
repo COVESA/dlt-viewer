@@ -1168,34 +1168,7 @@ bool Project::Save(QString filename)
     }
 
     /* Write Filter */
-    for(int num = 0; num < filter->topLevelItemCount (); num++)
-    {
-        QTreeWidgetItem *topItem = filter->topLevelItem(num);
-        if(topItem->type() == filtergroup_type)
-        {
-            FilterGroupItem *group = (FilterGroupItem*)topItem;
-            xml.writeStartElement("filtergroup");
-            xml.writeTextElement("groupname", group->groupName);
-            xml.writeTextElement("groupenabled", QString("%1").arg(group->checkState(0) == Qt::Checked ? 1 : 0));
-            for(int child = 0; child < group->childCount(); child++)
-            {
-                FilterItem *item = (FilterItem*)group->child(child);
-                xml.writeStartElement("pfilter");
-                item->filter.SaveFilterItem(xml);
-                xml.writeEndElement(); // pfilter
-            }
-            xml.writeEndElement(); // filtergroup
-        }
-        else
-        {
-            FilterItem *item = (FilterItem*)topItem;
-            xml.writeStartElement("pfilter"); // this should be filter, but to be compatible keep it
-
-            item->filter.SaveFilterItem(xml);
-
-            xml.writeEndElement(); // filter
-        }
-    }
+    writeFilterItems(xml, "pfilter"); // this should be filter, but to be compatible keep it
 
     /* Write Plugin */
     for(int num = 0; num < plugin->topLevelItemCount(); num++)
@@ -1221,17 +1194,8 @@ bool Project::Save(QString filename)
     return true;
 }
 
-bool Project::SaveFilter(QString filename)
+void Project::writeFilterItems(QXmlStreamWriter &xml, const QString &filterElement)
 {
-    QFile file(filename);
-    if (!file.open(QFile::WriteOnly | QFile::Truncate | QFile::Text))
-        return false;
-
-    QXmlStreamWriter xml(&file);
-    xml.setAutoFormatting(true);
-    xml.writeStartDocument();
-    xml.writeStartElement("dltfilter");
-
     for(int num = 0; num < filter->topLevelItemCount(); num++)
     {
         QTreeWidgetItem *topItem = filter->topLevelItem(num);
@@ -1244,7 +1208,7 @@ bool Project::SaveFilter(QString filename)
             for(int child = 0; child < group->childCount(); child++)
             {
                 FilterItem *item = (FilterItem*)group->child(child);
-                xml.writeStartElement("filter");
+                xml.writeStartElement(filterElement);
                 item->filter.SaveFilterItem(xml);
                 xml.writeEndElement(); // filter
             }
@@ -1253,11 +1217,25 @@ bool Project::SaveFilter(QString filename)
         else
         {
             FilterItem *item = (FilterItem*)topItem;
-            xml.writeStartElement("filter");
+            xml.writeStartElement(filterElement);
             item->filter.SaveFilterItem(xml);
             xml.writeEndElement(); // filter
         }
     }
+}
+
+bool Project::SaveFilter(QString filename)
+{
+    QFile file(filename);
+    if (!file.open(QFile::WriteOnly | QFile::Truncate | QFile::Text))
+        return false;
+
+    QXmlStreamWriter xml(&file);
+    xml.setAutoFormatting(true);
+    xml.writeStartDocument();
+    xml.writeStartElement("dltfilter");
+
+    writeFilterItems(xml, "filter");
 
     xml.writeEndElement(); // dltfilter
     xml.writeEndDocument();

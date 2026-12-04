@@ -8356,8 +8356,8 @@ void MainWindow::on_filtersEnabled_toggled(bool checked)
     ui->checkBoxSortByTime->setEnabled(checked);
     ui->checkBoxSortByTimestamp->setEnabled(checked);
     ui->checkBoxFilterRange->setEnabled(checked);
-    ui->lineEditFilterStart->setEnabled(ui->checkBoxFilterRange->isChecked() & checked);
-    ui->lineEditFilterEnd->setEnabled(ui->checkBoxFilterRange->isChecked() & checked);
+    ui->lineEditFilterStart->setEnabled(ui->checkBoxFilterRange->isChecked() && checked);
+    ui->lineEditFilterEnd->setEnabled(ui->checkBoxFilterRange->isChecked() && checked);
 
     applyConfigEnabled(true);
 }

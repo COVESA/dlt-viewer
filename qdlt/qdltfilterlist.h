@@ -125,6 +125,11 @@ public:
     */
     QString getFilename() const { return filename; }
 
+    //! Return the error text of the last failed LoadFilter call, empty on success.
+    /*!
+    */
+    QString getLastLoadError() const { return lastLoadError; }
+
     //! Update the presorted list for performance improvement.
     /*!
     */
@@ -145,6 +150,9 @@ private:
 
     //! The filename of the filter list including complete path.
     QString filename;
+
+    //! Error text of the last failed LoadFilter call.
+    QString lastLoadError;
 
     //! List of mfilters.
     QList<QDltFilter*> mfilters;

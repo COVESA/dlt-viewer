@@ -35,6 +35,7 @@
 #include <QDateTime>
 #include <QSerialPort>
 #include <QPluginLoader>
+#include <QXmlStreamWriter>
 
 #include <cstdint>
 
@@ -307,7 +308,7 @@ public:
     QDltSettingsManager *settings;
 
 private:
-
+    void writeFilterItems(QXmlStreamWriter &xml, const QString &filterElement);
 
 };
 

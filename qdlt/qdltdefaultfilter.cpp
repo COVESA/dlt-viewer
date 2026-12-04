@@ -88,7 +88,7 @@ void QDltDefaultFilter::loadDirectory(QString path)
             const QString malformedFile = dir.absolutePath()+"/"+fileName;
             qWarning() << "Skipping malformed default filter file" << malformedFile;
             malformedFilterFiles.append(malformedFile);
-            malformedFilterErrors.append(QString());
+            malformedFilterErrors.append(filterList->getLastLoadError());
             delete filterList;
             continue;
         }

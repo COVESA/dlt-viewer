@@ -306,11 +306,13 @@ QByteArray QDltFilterList::createMD5()
 bool QDltFilterList::LoadFilter(QString _filename, bool replace){
     bool retVal = true;
 
+    lastLoadError.clear();
+
     QFile file(_filename);
 
     if (!file.open(QFile::ReadOnly | QFile::Text))
     {
-
+        lastLoadError = file.errorString();
         return false;
     }
 
@@ -348,6 +350,7 @@ bool QDltFilterList::LoadFilter(QString _filename, bool replace){
     if (xml.hasError())
     {
      qDebug() << "Error in processing filter file" << filename << xml.errorString();
+     lastLoadError = QString("%1 (line %2, column %3)").arg(xml.errorString()).arg(xml.lineNumber()).arg(xml.columnNumber());
      retVal = false;
     }
 
