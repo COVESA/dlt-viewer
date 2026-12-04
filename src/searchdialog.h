@@ -31,6 +31,7 @@
 #include <QRegularExpression>
 #include <QStringList>
 #include <QTableView>
+#include <QProcess>
 
 #include <atomic>
 #include <cstdint>

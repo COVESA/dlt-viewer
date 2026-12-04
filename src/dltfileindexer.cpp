@@ -12,12 +12,14 @@
 #include <QFileInfo>
 #include <QFile>
 #include <QThreadPool>
+#include <QThread>
 #include <QtConcurrent/QtConcurrent>
 #include <algorithm>
 #include <vector>
 #include <limits>
 
 #include "qdltoptmanager.h"
+#include "qdltsettingsmanager.h"
 
 extern "C" {
     #include "dlt_common.h"
@@ -420,6 +422,7 @@ bool DltFileIndexer::indexFilter(QStringList filenames)
     quint64 ix = 0;
     unsigned int iPercent = 0;
     const qint64 totalSize = dltFile->size();
+    const bool maxThreadsEnabled = QDltSettingsManager::getInstance()->maxThreadsEnabled == 1;
 
     // get filter list
     filterList = dltFile->getFilterList();
@@ -461,6 +464,8 @@ bool DltFileIndexer::indexFilter(QStringList filenames)
         // loading filter index from filter is successful
         qDebug() << "Loaded filter index cache for files" << filenames;
         computeMarkerCountsFromIndex(filterList, indexFilterList);
+        qDebug() << "[Filter] Max Threads" << (maxThreadsEnabled ? "ENABLED" : "DISABLED")
+                 << "- cached results, no filter workers";
         return true;
     }
 
@@ -469,6 +474,8 @@ bool DltFileIndexer::indexFilter(QStringList filenames)
     if(totalSize == 0)
     {
         // No need to do anything here.
+        qDebug() << "[Filter] Max Threads" << (maxThreadsEnabled ? "ENABLED" : "DISABLED")
+                 << "- empty file, no filter workers";
         return true;
     }
 
@@ -480,13 +487,28 @@ bool DltFileIndexer::indexFilter(QStringList filenames)
     // get silent mode
     bool silentMode = !QDltOptManager::getInstance()->issilentMode();
 
-    const bool useIndexerThread = false;
+    const bool useIndexerThread = maxThreadsEnabled;
 
     // Parallel filtering runs for modeFilter, and for modeIndexAndFilter only without active viewer plugins (thread-unsafe message ordering).
     const bool noActiveViewerPlugins = activeViewerPlugins.isEmpty();
     // Add multithreaded check to parallel-path gate; reloadLogFile(false, false) expects synchronous execution
     const bool useParallelFilterIndexing = parallelFilterIndexingEnabled && !useIndexerThread &&
             (mode == modeFilter || (mode == modeIndexAndFilter && noActiveViewerPlugins));
+
+    if(useIndexerThread)
+    {
+        qDebug() << "[Filter] Max Threads ENABLED - queued filtering uses 1 filter worker, not a thread pool";
+    }
+    else if(useParallelFilterIndexing)
+    {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        qDebug() << "[Filter] Max Threads DISABLED - parallel filter pool limit:" << QThreadPool::globalInstance()->maxThreadCount();
+#else
+        qDebug() << "[Filter] Max Threads DISABLED - sequential filter (Qt 5)";
+#endif
+    }
+    else
+        qDebug() << "[Filter] Max Threads DISABLED - sequential filter";
 
     if(useParallelFilterIndexing)
     {
@@ -595,9 +617,6 @@ bool DltFileIndexer::indexFilter(QStringList filenames)
             indexerThread.wait();
         }
     }
-
-    // update performance counter
-    //msecsFilterCounter = time.elapsed();
 
     // use sorted values if sort by time enabled
     if(sortByTimeEnabled || sortByTimestampEnabled)
@@ -880,8 +899,7 @@ bool DltFileIndexer::indexDefaultFilter()
 
     if(useDefaultFilterThread)
     {
-        defaultFilterThread.setPriority(QThread::NormalPriority);
-        defaultFilterThread.start();
+        defaultFilterThread.start(QThread::NormalPriority);
     }
 
     /* run through the whole open file */
@@ -1024,6 +1042,9 @@ void DltFileIndexer::run()
     else if(mode == modeNone)
     {
         // only update view
+        qDebug() << "[Filter] Max Threads"
+                 << (QDltSettingsManager::getInstance()->maxThreadsEnabled == 1 ? "ENABLED" : "DISABLED")
+                 << "- filtering disabled, no filter workers";
         emit(finishIndex());
     }
 
@@ -1055,6 +1076,9 @@ void DltFileIndexer::run()
         else
         {
             // No active filtering rules during live re-filter -> avoid full CFI pass.
+            qDebug() << "[Filter] Max Threads"
+                     << (QDltSettingsManager::getInstance()->maxThreadsEnabled == 1 ? "ENABLED" : "DISABLED")
+                     << "- no active positive or negative filters, no filter workers";
             indexFilterList.clear();
             indexFilterListSorted.clear();
             getLogInfoList.clear();

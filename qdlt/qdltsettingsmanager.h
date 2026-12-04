@@ -136,6 +136,7 @@ public:
 
     QString importerPcapPorts; //local setting
     int filterCloseBehaviour; // local setting: 0=Ask, 1=Save, 2=Ignore
+    int maxThreadsEnabled; // local setting: enable max threads for search/filter
 };
 
 #endif // QDLTSETTINGSMANAGER_H

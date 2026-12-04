@@ -232,6 +232,7 @@ void QDltSettingsManager::writeSettings()
     settings->setValue("startup/showArguments",showArguments);
     settings->setValue("startup/showMsgId",showMsgId);
     settings->setValue("startup/filterCloseBehaviour",filterCloseBehaviour);
+    settings->setValue("startup/maxThreadsEnabled",maxThreadsEnabled);
 
     /* other */
     settings->setValue("startup/updateContextLoadingFile",updateContextLoadingFile);
@@ -509,6 +510,7 @@ void QDltSettingsManager::readSettings()
     showArguments = settings->value("startup/showArguments",0).toInt();
     showMsgId = settings->value("startup/showMsgId",0).toInt();
     filterCloseBehaviour = settings->value("startup/filterCloseBehaviour",0).toInt();
+    maxThreadsEnabled = settings->value("startup/maxThreadsEnabled",0).toInt();
 
     /* other */
     updateContextLoadingFile = settings->value("startup/updateContextLoadingFile",1).toInt();
