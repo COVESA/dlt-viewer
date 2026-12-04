@@ -35,12 +35,13 @@
 #include <QDateTime>
 #include <QSerialPort>
 #include <QPluginLoader>
+#include <QXmlStreamWriter>
 
 #include <cstdint>
 
 #define RECONNECT_TIMEOUT 3
 
-enum dlt_item_type { ecu_type = QTreeWidgetItem::UserType, application_type, context_type, filter_type, plugin_type };
+enum dlt_item_type { ecu_type = QTreeWidgetItem::UserType, application_type, context_type, filter_type, filtergroup_type, plugin_type };
 
 class ApplicationItem;
 
@@ -220,6 +221,17 @@ private:
 
 };
 
+class FilterGroupItem : public QTreeWidgetItem
+{
+public:
+    FilterGroupItem(QTreeWidgetItem *parent = 0);
+    ~FilterGroupItem();
+
+    QString groupName;
+
+    void update();
+};
+
 //Forward declaration
 class MyPluginDockWidget;
 
@@ -301,7 +313,7 @@ public:
     QDltSettingsManager *settings;
 
 private:
-
+    void writeFilterItems(QXmlStreamWriter &xml, const QString &filterElement);
 
 };
 

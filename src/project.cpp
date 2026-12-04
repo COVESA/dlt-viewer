@@ -563,6 +563,22 @@ void FilterItem::update()
     setData(1,0,QString("%1 (%2)").arg(filter.name).arg(text));
 }
 
+FilterGroupItem::FilterGroupItem(QTreeWidgetItem *parent)
+    : QTreeWidgetItem(parent, filtergroup_type)
+{
+    groupName = "New Filter Group";
+    setCheckState(0, Qt::Checked);
+    setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled | Qt::ItemIsDragEnabled | Qt::ItemIsDropEnabled | Qt::ItemIsUserCheckable);
+}
+
+FilterGroupItem::~FilterGroupItem()
+{
+}
+
+void FilterGroupItem::update()
+{
+    setData(1, 0, QString("[Group] %1").arg(groupName));
+}
 
 MyPluginDockWidget::MyPluginDockWidget(){
     pluginitem = NULL;
@@ -729,6 +745,7 @@ bool Project::Load(QString filename)
     ApplicationItem *applicationitem = 0;
     ContextItem *contextitem = 0;
     FilterItem *filteritem = 0;
+    FilterGroupItem *filtergroupitem = 0;
     PluginItem *pluginitem = 0;
     PluginItem *pluginitemexist = 0;
 
@@ -769,6 +786,19 @@ bool Project::Load(QString filename)
               {
                   filteritem = new FilterItem();
 
+              }
+              if(xml.name() == QString("filtergroup"))
+              {
+                  filtergroupitem = new FilterGroupItem();
+              }
+              if(xml.name() == QString("groupname") && filtergroupitem && !filteritem)
+              {
+                  filtergroupitem->groupName = xml.readElementText();
+                  filtergroupitem->update();
+              }
+              if(xml.name() == QString("groupenabled") && filtergroupitem && !filteritem)
+              {
+                  filtergroupitem->setCheckState(0, xml.readElementText().toInt() ? Qt::Checked : Qt::Unchecked);
               }
               if(xml.name() == QString("plugin"))
               {
@@ -1009,13 +1039,29 @@ bool Project::Load(QString filename)
               }
               if(xml.name() == QString("pfilter")) // this should be filter, but to be compatible keep it
               {
-                  if(filter && filteritem)
+                  if(filteritem)
                   {
-                    filter->addTopLevelItem(filteritem);
-                    filteritem->update();
+                      if(filtergroupitem)
+                      {
+                          filtergroupitem->addChild(filteritem);
+                      }
+                      else if(filter)
+                      {
+                          filter->addTopLevelItem(filteritem);
+                      }
+                      filteritem->update();
                   }
                   filteritem = 0;
 
+              }
+              if(xml.name() == QString("filtergroup"))
+              {
+                  if(filter && filtergroupitem)
+                  {
+                      filter->addTopLevelItem(filtergroupitem);
+                      filtergroupitem->update();
+                  }
+                  filtergroupitem = 0;
               }
               if(xml.name() == QString("plugin"))
               {
@@ -1147,15 +1193,7 @@ bool Project::Save(QString filename)
     }
 
     /* Write Filter */
-    for(int num = 0; num < filter->topLevelItemCount (); num++)
-    {
-        FilterItem *item = (FilterItem*)filter->topLevelItem(num);
-        xml.writeStartElement("pfilter"); // this should be filter, but to be compatible keep it
-
-        item->filter.SaveFilterItem(xml);
-
-        xml.writeEndElement(); // filter
-    }
+    writeFilterItems(xml, "pfilter"); // this should be filter, but to be compatible keep it
 
     /* Write Plugin */
     for(int num = 0; num < plugin->topLevelItemCount(); num++)
@@ -1181,60 +1219,183 @@ bool Project::Save(QString filename)
     return true;
 }
 
-bool Project::SaveFilter(QString filename)
+void Project::writeFilterItems(QXmlStreamWriter &xml, const QString &filterElement)
 {
-    QDltFilterList filterList;
-
-    for(int num = 0; num < filter->topLevelItemCount (); num++)
+    for(int num = 0; num < filter->topLevelItemCount(); num++)
     {
-        FilterItem *item = (FilterItem*)filter->topLevelItem(num);
-        QDltFilter *filter = new QDltFilter();
-        *filter = item->filter;
-        filterList.filters.append(filter);
+        QTreeWidgetItem *topItem = filter->topLevelItem(num);
+        if(topItem->type() == filtergroup_type)
+        {
+            FilterGroupItem *group = (FilterGroupItem*)topItem;
+            xml.writeStartElement("filtergroup");
+            xml.writeTextElement("groupname", group->groupName);
+            xml.writeTextElement("groupenabled", QString("%1").arg(group->checkState(0) == Qt::Checked ? 1 : 0));
+            for(int child = 0; child < group->childCount(); child++)
+            {
+                FilterItem *item = (FilterItem*)group->child(child);
+                xml.writeStartElement(filterElement);
+                item->filter.SaveFilterItem(xml);
+                xml.writeEndElement(); // filter
+            }
+            xml.writeEndElement(); // filtergroup
+        }
+        else
+        {
+            FilterItem *item = (FilterItem*)topItem;
+            xml.writeStartElement(filterElement);
+            item->filter.SaveFilterItem(xml);
+            xml.writeEndElement(); // filter
+        }
     }
-
-    return filterList.SaveFilter(filename);
 }
 
-bool Project::LoadFilter(QString filename, bool replace){
+bool Project::SaveFilter(QString filename)
+{
+    QFile file(filename);
+    if (!file.open(QFile::WriteOnly | QFile::Truncate | QFile::Text))
+        return false;
 
-    QDltFilterList filterList;
+    QXmlStreamWriter xml(&file);
+    xml.setAutoFormatting(true);
+    xml.writeStartDocument();
+    xml.writeStartElement("dltfilter");
 
-    if(!filterList.LoadFilter(filename,replace))
+    writeFilterItems(xml, "filter");
+
+    xml.writeEndElement(); // dltfilter
+    xml.writeEndDocument();
+    file.close();
+    return true;
+}
+
+bool Project::LoadFilter(QString filename, bool replace)
+{
+    QFile file(filename);
+    if (!file.open(QFile::ReadOnly | QFile::Text))
     {
-        if ( QDltOptManager::getInstance()->issilentMode() == false )
+        if(QDltOptManager::getInstance()->issilentMode() == false)
         {
             QMessageBox msgBox(
                 QMessageBox::Critical,
                 QString("DLT Viewer"),
                 QString("Loading DLT filter file failed:\n%1").arg(QDir::toNativeSeparators(filename)),
                 QMessageBox::Ok);
-            if(!filterList.getLastLoadError().isEmpty())
-            {
-                msgBox.setDetailedText(filterList.getLastLoadError());
-            }
+            msgBox.setDetailedText(file.errorString());
             msgBox.exec();
         }
         else
         {
             qDebug() << "Loading" << QDir::toNativeSeparators(filename) << "DLT filter file failed!"
-                     << filterList.getLastLoadError();
+                     << file.errorString();
         }
         return false;
     }
 
+    FilterGroupItem *filtergroupitem = nullptr;
+    FilterItem *filteritem = nullptr;
+
+    struct LoadedEntry {
+        FilterGroupItem *group = nullptr;
+        FilterItem *filter = nullptr;
+    };
+    QList<LoadedEntry> loadedEntries;
+
+    QXmlStreamReader xml(&file);
+    while(!xml.atEnd())
+    {
+        xml.readNext();
+        if(xml.isStartElement())
+        {
+            if(xml.name() == QString("filtergroup"))
+                filtergroupitem = new FilterGroupItem();
+            if(xml.name() == QString("filter"))
+                filteritem = new FilterItem();
+            if(xml.name() == QString("groupname") && filtergroupitem && !filteritem)
+            {
+                filtergroupitem->groupName = xml.readElementText();
+                filtergroupitem->update();
+            }
+            if(xml.name() == QString("groupenabled") && filtergroupitem && !filteritem)
+                filtergroupitem->setCheckState(0, xml.readElementText().toInt() ? Qt::Checked : Qt::Unchecked);
+            if(filteritem)
+                filteritem->filter.LoadFilterItem(xml);
+        }
+        if(xml.isEndElement())
+        {
+            if(xml.name() == QString("filter") && filteritem)
+            {
+                if(filtergroupitem)
+                {
+                    filtergroupitem->addChild(filteritem);
+                }
+                else
+                {
+                    LoadedEntry entry;
+                    entry.filter = filteritem;
+                    loadedEntries.append(entry);
+                }
+                filteritem = nullptr;
+            }
+            if(xml.name() == QString("filtergroup") && filtergroupitem)
+            {
+                LoadedEntry entry;
+                entry.group = filtergroupitem;
+                loadedEntries.append(entry);
+                filtergroupitem = nullptr;
+            }
+        }
+    }
+
+    if(xml.hasError())
+    {
+        const QString parseError = QString("%1 (line %2, column %3)")
+                .arg(xml.errorString()).arg(xml.lineNumber()).arg(xml.columnNumber());
+        if(QDltOptManager::getInstance()->issilentMode() == false)
+        {
+            QMessageBox msgBox(
+                QMessageBox::Critical,
+                QString("DLT Viewer"),
+                QString("Loading DLT filter file failed:\n%1").arg(QDir::toNativeSeparators(filename)),
+                QMessageBox::Ok);
+            msgBox.setDetailedText(parseError);
+            msgBox.exec();
+        }
+        else
+        {
+            qDebug() << "Loading" << QDir::toNativeSeparators(filename) << "DLT filter file failed!"
+                     << parseError;
+        }
+        delete filteritem;
+        delete filtergroupitem;
+        for(auto &entry : loadedEntries)
+        {
+            delete entry.group;
+            delete entry.filter;
+        }
+        file.close();
+        return false;
+    }
+
+    file.close();
 
     if(replace)
         filter->clear();
 
-    for(int num=0;num<filterList.filters.size();num++)
+    for(auto &entry : loadedEntries)
     {
-        FilterItem *filteritem = new FilterItem();
-        filteritem->filter = *(filterList.filters[num]);
-        filter->addTopLevelItem(filteritem);
-        filteritem->update();
+        if(entry.group)
+        {
+            filter->addTopLevelItem(entry.group);
+            entry.group->update();
+            for(int i = 0; i < entry.group->childCount(); i++)
+                ((FilterItem*)entry.group->child(i))->update();
+        }
+        else if(entry.filter)
+        {
+            filter->addTopLevelItem(entry.filter);
+            entry.filter->update();
+        }
     }
 
     return true;
-
 }

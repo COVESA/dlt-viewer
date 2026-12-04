@@ -587,11 +587,13 @@ private slots:
     void on_action_menuFilter_Delete_triggered();
     void on_action_menuFilter_Edit_triggered();
     void on_action_menuFilter_Add_triggered();
+    void on_action_menuFilter_AddGroup_triggered();
     void on_action_menuFilter_Clear_all_triggered();
     void on_action_menuFilter_Duplicate_triggered();
     void on_action_menuFilter_Append_Filters_triggered();
     void onactionmenuFilter_SetAllActiveTriggered();
     void onactionmenuFilter_SetAllInactiveTriggered();
+    void on_pushButtonEnableAllFilters_clicked(bool checked);
     void on_actionFiltered_Message_Count_triggered();
 
     // Plugin methods

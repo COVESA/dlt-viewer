@@ -297,10 +297,24 @@ CTableModel::CTableModel(const QString & /*data*/, QObject *parent)
         QString visu_data = msg->toStringPayload().simplified().remove(QChar::Null);
         if((QDltSettingsManager::getInstance()->value("startup/filtersEnabled", true).toBool()))
         {
-            for(int num = 0; num < project->filter->topLevelItemCount (); num++) {
-                FilterItem *item = (FilterItem*)project->filter->topLevelItem(num);
-                if(item && item->checkState(0) == Qt::Checked && item->filter.enableRegexSearchReplace) {
+            auto applyRegexReplace = [&visu_data](QTreeWidgetItem *treeItem) {
+                if(treeItem->type() == filtergroup_type)
+                    return;
+                FilterItem *item = static_cast<FilterItem*>(treeItem);
+                if(item->checkState(0) == Qt::Checked && item->filter.enableRegexSearchReplace) {
                     visu_data.replace(QRegularExpression(item->filter.regex_search), item->filter.regex_replace);
+                }
+            };
+            for(int num = 0; num < project->filter->topLevelItemCount (); num++) {
+                QTreeWidgetItem *topItem = project->filter->topLevelItem(num);
+                if(topItem->type() == filtergroup_type)
+                {
+                    for(int c = 0; c < topItem->childCount(); c++)
+                        applyRegexReplace(topItem->child(c));
+                }
+                else
+                {
+                    applyRegexReplace(topItem);
                 }
             }
         }

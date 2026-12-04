@@ -3178,10 +3178,24 @@ bool MainWindow::anyFiltersEnabled()
     bool foundEnabledFilter = false;
     for(int num = 0; num < project.filter->topLevelItemCount (); num++)
     {
-        FilterItem *item = (FilterItem*)project.filter->topLevelItem(num);
-        if(item->checkState(0) == Qt::Checked)
+        QTreeWidgetItem *topItem = project.filter->topLevelItem(num);
+        if(topItem->type() == filtergroup_type)
+        {
+            for(int c = 0; c < topItem->childCount(); c++)
+            {
+                if(topItem->child(c)->checkState(0) == Qt::Checked)
+                {
+                    foundEnabledFilter = true;
+                    break;
+                }
+            }
+        }
+        else if(topItem->checkState(0) == Qt::Checked)
         {
             foundEnabledFilter = true;
+        }
+        if(foundEnabledFilter)
+        {
             break;
         }
     }
@@ -4086,15 +4100,19 @@ void MainWindow::on_filterWidget_customContextMenuRequested(QPoint pos)
     connect(action, SIGNAL(triggered()), this, SLOT(on_action_menuFilter_Add_triggered()));
     menu.addAction(action);
 
+    action = new QAction("Add Filter Group...", this);
+    connect(action, SIGNAL(triggered()), this, SLOT(on_action_menuFilter_AddGroup_triggered()));
+    menu.addAction(action);
+
     action = new QAction("Filter Edit...", this);
-    if(list.size() != 1)
+    if(list.size() != 1 || (list.size() == 1 && list.at(0)->type() == filtergroup_type))
         action->setEnabled(false);
     else
         connect(action, SIGNAL(triggered()), this, SLOT(on_action_menuFilter_Edit_triggered()));
     menu.addAction(action);
 
     action = new QAction("Filter Duplicate...", this);
-    if(list.size() != 1)
+    if(list.size() != 1 || (list.size() == 1 && list.at(0)->type() == filtergroup_type))
         action->setEnabled(false);
     else
         connect(action, SIGNAL(triggered()), this, SLOT(on_action_menuFilter_Duplicate_triggered()));
@@ -7455,11 +7473,35 @@ void MainWindow::on_action_menuFilter_Add_triggered() {
     }
 }
 
+void MainWindow::on_action_menuFilter_AddGroup_triggered()
+{
+    bool ok;
+    QString name = QInputDialog::getText(this, tr("Add Filter Group"),
+                                         tr("Group name:"), QLineEdit::Normal,
+                                         tr("New Filter Group"), &ok);
+    if(ok && !name.isEmpty())
+    {
+        FilterGroupItem *group = new FilterGroupItem();
+        group->groupName = name;
+        group->update();
+        project.filter->addTopLevelItem(group);
+        project.filter->expandItem(group);
+        filterIsChanged = true;
+    }
+}
+
 void MainWindow::filterDialogWrite(FilterDialog &dlg,FilterItem* item)
 {
     dlg.setType((int)(item->filter.type));
 
     dlg.setName(item->filter.name);
+
+    // populate current group name so the user can see and change it
+    if(item->parent() && item->parent()->type() == filtergroup_type)
+        dlg.setGroup(((FilterGroupItem*)item->parent())->groupName);
+    else
+        dlg.setGroup(QString());
+
     dlg.setEcuId(item->filter.ecuid);
     dlg.setApplicationId(item->filter.apid);
     dlg.setContextId(item->filter.ctid);
@@ -7539,6 +7581,54 @@ void MainWindow::filterDialogRead(FilterDialog &dlg,FilterItem* item)
     item->filter.logLevelMin = dlg.getLogLevelMin();
     item->filter.messageIdMax=dlg.getMessageId_max();
     item->filter.messageIdMin=dlg.getMessageId_min();
+
+    // handle group assignment: move item to the named group (or top level if empty)
+    QString targetGroup = dlg.getGroup();
+    QTreeWidgetItem *currentParent = item->parent();
+    QString currentGroupName;
+    if(currentParent && currentParent->type() == filtergroup_type)
+        currentGroupName = ((FilterGroupItem*)currentParent)->groupName;
+
+    if(targetGroup != currentGroupName)
+    {
+        // detach from current location without deleting
+        if(currentParent)
+            currentParent->takeChild(currentParent->indexOfChild(item));
+        else
+            project.filter->takeTopLevelItem(project.filter->indexOfTopLevelItem(item));
+
+        if(targetGroup.isEmpty())
+        {
+            project.filter->addTopLevelItem(item);
+        }
+        else
+        {
+            // find existing group or create one
+            FilterGroupItem *targetGroupItem = nullptr;
+            for(int i = 0; i < project.filter->topLevelItemCount(); i++)
+            {
+                QTreeWidgetItem *top = project.filter->topLevelItem(i);
+                if(top->type() == filtergroup_type)
+                {
+                    FilterGroupItem *g = (FilterGroupItem*)top;
+                    if(g->groupName == targetGroup)
+                    {
+                        targetGroupItem = g;
+                        break;
+                    }
+                }
+            }
+            if(!targetGroupItem)
+            {
+                targetGroupItem = new FilterGroupItem();
+                targetGroupItem->groupName = targetGroup;
+                targetGroupItem->update();
+                project.filter->addTopLevelItem(targetGroupItem);
+            }
+            targetGroupItem->addChild(item);
+            project.filter->expandItem(targetGroupItem);
+        }
+    }
 
     /* update filter item */
     item->update();
@@ -7638,16 +7728,26 @@ bool MainWindow::findFilteredLines()
         // Rebuild marker list from currently loaded filters (including .dlf loaded ones).
         for(int num = 0; num < project.filter->topLevelItemCount(); num++)
         {
-            FilterItem *item = static_cast<FilterItem *>(project.filter->topLevelItem(num));
-            if(item == nullptr)
+            QTreeWidgetItem *topItem = project.filter->topLevelItem(num);
+            QList<QTreeWidgetItem*> items;
+            if(topItem->type() == filtergroup_type)
             {
-                continue;
+                for(int c = 0; c < topItem->childCount(); c++)
+                    items.append(topItem->child(c));
             }
-
-            if(item->filter.isMarker() && item->filter.enableFilter)
+            else
             {
-                const QString &filterName = item->filter.name;
-                filterCountMap[filterName] = markerCounts.value(filterName, 0);
+                items.append(topItem);
+            }
+            for(auto *wi : items)
+            {
+                if(wi->type() == filtergroup_type) continue;
+                FilterItem *item = static_cast<FilterItem*>(wi);
+                if(item->filter.isMarker() && item->filter.enableFilter)
+                {
+                    const QString &filterName = item->filter.name;
+                    filterCountMap[filterName] = markerCounts.value(filterName, 0);
+                }
             }
         }
     }
@@ -7711,7 +7811,7 @@ void MainWindow::on_action_menuFilter_Duplicate_triggered() {
 
     /* get selected filter form list */
     QList<QTreeWidgetItem *> list = widget->selectedItems();
-    if((list.count() == 1) ) {
+    if((list.count() == 1) && list.at(0)->type() != filtergroup_type) {
         FilterItem* item = (FilterItem*) list.at(0);
 
         /* show filter dialog */
@@ -7745,7 +7845,7 @@ void MainWindow::on_action_menuFilter_Edit_triggered()
 
     /* get selected filter form list */
     QList<QTreeWidgetItem *> list = widget->selectedItems();
-    if((list.count() == 1) ) {
+    if((list.count() == 1) && list.at(0)->type() != filtergroup_type) {
         FilterItem* item = (FilterItem*) list.at(0);
 
         /* show filter dialog */
@@ -7776,6 +7876,15 @@ void MainWindow::on_action_menuFilter_Delete_triggered()
     filterIsChanged = true;
 }
 
+void MainWindow::on_pushButtonEnableAllFilters_clicked(bool checked)
+{
+    if(checked)
+        onactionmenuFilter_SetAllActiveTriggered();
+    else
+        onactionmenuFilter_SetAllInactiveTriggered();
+    ui->pushButtonEnableAllFilters->setText(checked ? "Disable All Filters" : "Enable All Filters");
+}
+
 void MainWindow::onactionmenuFilter_SetAllActiveTriggered()
 {
     QTreeWidget *widget;
@@ -7787,23 +7896,35 @@ void MainWindow::onactionmenuFilter_SetAllActiveTriggered()
     else
         return;
 
-    if(widget->selectedItems().size())
-    {
-        for(int i = 0; i < widget->selectedItems().size(); i++)
+    auto setItemActive = [](QTreeWidgetItem *item) {
+        if(item->type() == filtergroup_type)
         {
-            FilterItem *tmp = (FilterItem*)widget->selectedItems().at(i);
+            item->setCheckState(0, Qt::Checked);
+            for(int i = 0; i < item->childCount(); i++)
+            {
+                if(item->child(i)->type() == filtergroup_type) continue;
+                FilterItem *child = (FilterItem*)item->child(i);
+                child->filter.enableFilter = true;
+                child->setCheckState(0, Qt::Checked);
+            }
+        }
+        else
+        {
+            FilterItem *tmp = (FilterItem*)item;
             tmp->filter.enableFilter = true;
             tmp->setCheckState(0, Qt::Checked);
         }
+    };
+
+    if(widget->selectedItems().size())
+    {
+        for(auto *sel : widget->selectedItems())
+            setItemActive(sel);
     }
     else
     {
         for(int i = 0; i < widget->topLevelItemCount(); i++)
-        {
-            FilterItem *tmp = (FilterItem*)widget->topLevelItem(i);
-            tmp->filter.enableFilter = true;
-            tmp->setCheckState(0, Qt::Checked);
-        }
+            setItemActive(widget->topLevelItem(i));
     }
 
     /* Defer the actual (re-)filtering/marker update until Apply Configuration is clicked. */
@@ -7821,23 +7942,35 @@ void MainWindow::onactionmenuFilter_SetAllInactiveTriggered()
     else
         return;
 
-    if(widget->selectedItems().size())
-    {
-        for(int i = 0; i < widget->selectedItems().size(); i++)
+    auto setItemInactive = [](QTreeWidgetItem *item) {
+        if(item->type() == filtergroup_type)
         {
-            FilterItem *tmp = (FilterItem*)widget->selectedItems().at(i);
+            item->setCheckState(0, Qt::Unchecked);
+            for(int i = 0; i < item->childCount(); i++)
+            {
+                if(item->child(i)->type() == filtergroup_type) continue;
+                FilterItem *child = (FilterItem*)item->child(i);
+                child->filter.enableFilter = false;
+                child->setCheckState(0, Qt::Unchecked);
+            }
+        }
+        else
+        {
+            FilterItem *tmp = (FilterItem*)item;
             tmp->filter.enableFilter = false;
             tmp->setCheckState(0, Qt::Unchecked);
         }
+    };
+
+    if(widget->selectedItems().size())
+    {
+        for(auto *sel : widget->selectedItems())
+            setItemInactive(sel);
     }
     else
     {
         for(int i = 0; i < widget->topLevelItemCount(); i++)
-        {
-            FilterItem *tmp = (FilterItem*)widget->topLevelItem(i);
-            tmp->filter.enableFilter = false;
-            tmp->setCheckState(0, Qt::Unchecked);
-        }
+            setItemInactive(widget->topLevelItem(i));
     }
 
     /* Defer the actual (re-)filtering/marker update until Apply Configuration is clicked. */
@@ -7854,46 +7987,31 @@ void MainWindow::on_action_menuFilter_Clear_all_triggered()
 
 void MainWindow::filterUpdate()
 {
-    QDltFilter *filter;
-
     /* update all filters from filter configuration to DLT filter list */
 
     /* clear old filter list */
     qfile.clearFilter();
 
-    /* iterate through all filters */
-    for(int num = 0; num < project.filter->topLevelItemCount (); num++)
-    {
-        FilterItem *item = (FilterItem*)project.filter->topLevelItem(num);
-
-        filter = new QDltFilter();
+    auto processFilterItem = [this](FilterItem *item) {
+        QDltFilter *filter = new QDltFilter();
         *filter = item->filter;
 
         if(item->filter.isMarker())
         {
-            //item->setBackground(0,QColor(item->filter.filterColour));
             item->setBackground(1,QColor(item->filter.filterColour));
-            //item->setForeground(0,QColor(0xff,0xff,0xff));
             item->setForeground(1,DltUiUtils::optimalTextColor(QColor(item->filter.filterColour)));
         }
         else
         {
-            //item->setBackground(0,QColor(0xff,0xff,0xff));
             item->setBackground(1,QColor(0xff,0xff,0xff));
-            //item->setForeground(0,QColor(0xff,0xff,0xff));
             item->setForeground(1,DltUiUtils::optimalTextColor(QColor(0xff,0xff,0xff)));
 
             if (QDltSettingsManager::UI_Colour::UI_Dark == QDltSettingsManager::getInstance()->uiColour)
             {
-                //item->setBackground(0,QColor(31,31,31));
                 item->setBackground(1,QColor(31,31,31));
-                //item->setForeground(0,QColor(0xff,0xff,0xff));
                 item->setForeground(1,DltUiUtils::optimalTextColor(QColor(31,31,31)));
             }
         }
-
-        // resize active column automatically
-        project.filter->resizeColumnToContents(0);
 
         if(filter->enableRegexp_Appid || filter->enableRegexp_Context || filter->enableRegexp_Header || filter->enableRegexp_Payload)
         {
@@ -7905,7 +8023,28 @@ void MainWindow::filterUpdate()
         }
 
         qfile.addFilter(filter);
+    };
+
+    /* iterate through all filters, including the ones inside filter groups */
+    for(int num = 0; num < project.filter->topLevelItemCount (); num++)
+    {
+        QTreeWidgetItem *topItem = project.filter->topLevelItem(num);
+        if(topItem->type() == filtergroup_type)
+        {
+            for(int c = 0; c < topItem->childCount(); c++)
+            {
+                if(topItem->child(c)->type() == filtergroup_type) continue;
+                processFilterItem((FilterItem*)topItem->child(c));
+            }
+        }
+        else
+        {
+            processFilterItem((FilterItem*)topItem);
+        }
     }
+
+    // resize active column automatically
+    project.filter->resizeColumnToContents(0);
     qfile.updateSortedFilter();
 }
 
@@ -8300,16 +8439,23 @@ void MainWindow::on_filterWidget_itemClicked(QTreeWidgetItem *item, int column)
 {
     if(column == 0)
     {
-        FilterItem *tmp = (FilterItem*)item;
-        if(tmp->checkState(column) == Qt::Unchecked)
+        if(item->type() == filtergroup_type)
         {
-            tmp->filter.enableFilter = false;
+            // propagate group enable state to all child filters
+            Qt::CheckState state = item->checkState(0);
+            for(int i = 0; i < item->childCount(); i++)
+            {
+                if(item->child(i)->type() == filtergroup_type) continue;
+                FilterItem *child = (FilterItem*)item->child(i);
+                child->setCheckState(0, state);
+                child->filter.enableFilter = (state == Qt::Checked);
+            }
         }
         else
         {
-            tmp->filter.enableFilter = true;
-        }
-        /* Do not touch qfile's active filter list or repaint the table here.
+            FilterItem *tmp = (FilterItem*)item;
+            tmp->filter.enableFilter = (tmp->checkState(column) == Qt::Checked);
+        } active filter list or repaint the table here.
          * Toggling the checkbox must only be a pending change - it must not
          * take effect (e.g. remove marker colours) until the user explicitly
          * clicks "Apply Configuration", which re-runs the CFI. */
