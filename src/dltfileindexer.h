@@ -14,9 +14,14 @@
 #include "qdltfile.h"
 #include "qdltplugin.h"
 #include "qdltpluginmanager.h"
+#include "messagestore.h"
+#include "indexservice.h"
 
 #define DLT_FILE_INDEXER_SEG_SIZE (1024*1024)
 #define DLT_FILE_INDEXER_FILE_VERSION 2
+
+// Batch read budget used by indexFilterParallel()'s workers.
+#define DLT_FILE_INDEXER_FILTER_BATCH_BYTES (8*1024*1024)
 
 class DltFileIndexerKey
 {
@@ -79,6 +84,9 @@ public:
     bool indexFilter(QStringList filenames);
     bool indexDefaultFilter();
 
+    // run the filter scan on multiple worker threads, each owning its own file handle and local result lists
+    bool indexFilterParallel(quint64 start, quint64 end, QDltFilterList &filterList, bool silentMode);
+
     // load/save filter index from/to file
     bool loadFilterIndexCache(QDltFilterList &filterList, QVector<qint64> &index, QStringList filenames);
     bool saveFilterIndexCache(QDltFilterList &filterList, QVector<qint64> index, QStringList filenames);
@@ -111,6 +119,9 @@ public:
     void setFiltersEnabled(bool enable) { filtersEnabled = enable; }
     bool getFiltersEnabled() { return filtersEnabled; }
 
+    // whether the last indexFilter pass actually applied filtering (filtersEnabled AND active filter rules exist)
+    bool getEffectiveFilteringEnabled() { return effectiveFilteringEnabled; }
+
     // enable/disable sort by time
     void setSortByTimeEnabled(bool enable) { sortByTimeEnabled = enable; }
     bool setSortByTimeEnabled() { return sortByTimeEnabled; }
@@ -122,6 +133,10 @@ public:
     // enable/disable multithreaded
     void setMultithreaded(bool enable) { multithreaded = enable; }
     bool getMultithreaded() { return multithreaded; }
+
+    // enable/disable parallel chunked filter indexing (Apply Filter path, mode == modeFilter)
+    void setParallelFilterIndexingEnabled(bool enable) { parallelFilterIndexingEnabled = enable; }
+    bool getParallelFilterIndexingEnabled() { return parallelFilterIndexingEnabled; }
 
     // get and set filter cache
     void setFilterCacheEnabled(bool enabled) { filterCacheEnabled = enabled; }
@@ -135,6 +150,8 @@ public:
     QMap<QString, int> getMarkerCounts() const;
     void addMarkerCount(const QString &filterName);
     void recomputeMarkerCounts(const QDltFilterList &filterList, const QVector<qint64> &indices);
+    //! Request early exit from an in-progress recomputeMarkerCounts() call.
+    void cancelMarkerCount();
 
     // let worker thread append to getLogInfoList
     void appendToGetLogInfoList(int value);
@@ -168,6 +185,10 @@ private:
     // File to work on
     QDltFile *dltFile;
 
+    // Shared service wrappers for message/index access.
+    CQDltFileMessageStoreAdapter messageStore;
+    CIndexService indexService;
+
     // Plugins to be used
     QDltPluginManager *pluginManager;
 
@@ -188,15 +209,18 @@ private:
     QVector<qint64> indexFilterList;
     QMap<DltFileIndexerKey,qint64> indexFilterListSorted;
 
-    // getLogInfoList
+    // getLogInfoList (appendToGetLogInfoList() guards writes with this mutex)
+    QMutex getLogInfoListLock;
     QList<int> getLogInfoList;
 
     // some flags
     bool pluginsEnabled;
     bool filtersEnabled;
+    bool effectiveFilteringEnabled;
     bool multithreaded;
     bool sortByTimeEnabled;
     bool sortByTimestampEnabled;
+    bool parallelFilterIndexingEnabled;
 
     // filter cache enabled
     bool filterCacheEnabled;
@@ -219,6 +243,7 @@ private:
 
     mutable QMutex markerCountLock;
     QMap<QString, int> markerCounts;
+    std::atomic<bool> markerCountCancelRequested{false};
 
     void resetMarkerCounts(const QDltFilterList &filterList);
     void computeMarkerCountsFromIndex(const QDltFilterList &filterList, const QVector<qint64> &indices);
@@ -251,6 +276,9 @@ signals:
 
     // complete index creation of default filter finished
     void finishDefaultFilter();
+
+    // emitted when run() finishes without producing the expected completion signal for the active mode
+    void runAborted();
 
     //signal for progress bar while displaying marked message count
     void markerCountProgressMax(int max);

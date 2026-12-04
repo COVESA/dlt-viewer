@@ -16,7 +16,9 @@ FileExplorerTab::FileExplorerTab(QWidget* parent)
 
     m_fsModel = new QFileSystemModel(this);
     m_fsModel->setNameFilterDisables(false);
-    m_fsModel->setNameFilters(QStringList() << "*.dlt" << "*.dlf" << "*.dlp" << "*.pcap" << "*.mf4");
+    // name filters are case-sensitive on Linux/macOS, so list upper-case variants too
+    m_fsModel->setNameFilters(QStringList() << "*.dlt" << "*.dlf" << "*.dlp" << "*.pcap" << "*.mf4"
+                                            << "*.DLT" << "*.DLF" << "*.DLP" << "*.PCAP" << "*.MF4");
     m_fsModel->setRootPath(QDir::rootPath());
 
     m_fsSortProxyModel = new SortFilterProxyModel(this);
@@ -49,8 +51,12 @@ void FileExplorerTab::on_exploreView_activated(const QModelIndex &index)
 {
     QString path = getPathFromModelIndex(index);
     // send signal only for supported file extensions
-    if (path.endsWith(".dlt") || path.endsWith(".dlf") || path.endsWith(".dlp") || path.endsWith(".pcap") || path.endsWith(".mf4")) {
-        emit fileActivated(path);
+    static const QStringList supported = {".dlt", ".dlf", ".dlp", ".pcap", ".mf4"};
+    for (const QString &ext : supported) {
+        if (path.endsWith(ext, Qt::CaseInsensitive)) {
+            emit fileActivated(path);
+            break;
+        }
     }
 }
 

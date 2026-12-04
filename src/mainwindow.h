@@ -44,6 +44,9 @@
 #include "tablemodel.h"
 #include "settingsdialog.h"
 #include "searchdialog.h"
+#include "messagestore.h"
+#include "indexservice.h"
+#include "decodecacheservice.h"
 #include "filterdialog.h"
 #include "dltfileindexer.h"
 #include "workingdirectory.h"
@@ -103,6 +106,7 @@ namespace ToolbarPosition {
 extern "C"
 {
 #include "dlt_common.h"
+#include "qdltimporter.h"
 }
 
 namespace Ui {
@@ -119,9 +123,13 @@ class MainWindow : public QMainWindow
 public:
     explicit MainWindow(QWidget *parent = 0);
     ~MainWindow();
-    bool isBackgroundOperationInProgress() const { return false; }
+
+    // Public methods for status checking
+    bool isBackgroundOperationInProgress() const;
 
 private:
+    void setupSortByTimestampToolbarButton();
+
     Ui::MainWindow *ui;
     /* Timer for connecting to ECUs */
     QTimer timer;
@@ -133,11 +141,15 @@ private:
     QFile outputfile;
     bool outputfileIsTemporary;
     bool outputfileIsFromCLI;
-    TableModel *tableModel;
-    SearchTableModel *m_searchtableModel;
+    CTableModel *m_tableModel;
+    CSearchTableModel *m_searchtableModel;
+    CQDltFileMessageStoreAdapter m_messageStore;
+    CIndexService m_indexService;
+    CDecodeCacheService m_decodeCacheService;
     WorkingDirectory workingDirectory;
     bool filterIsChanged;
     bool m_suppressPluginSelectionRefresh = false;
+    bool m_suppressPluginAutoload = false;
 
     //Maps to hold the filter values - findFilteredLines() & MarkedMessages
     QMap<QString, int> filterCountMap;
@@ -157,13 +169,13 @@ private:
     unsigned long totalSyncFoundRcvd;
 
     /* Search */
-    SearchDialog *searchDlg;
+    CSearchDialog *m_searchDlg;
     QShortcut *m_shortcut_searchnext;
     QShortcut *m_shortcut_searchprev;
     SearchForm* searchInput;
 
     /* CRLF Filter Window */
-    CrlfFilterWindow *crlfFilterWindow;
+    CrlfFilterWindow *m_crlfFilterWindow;
 
     /* Shortcuts */
     QShortcut *copyPayloadShortcut;
@@ -248,8 +260,14 @@ private:
     /* DLT File opened only Read only */
     bool isDltFileReadOnly;
 
+    bool m_liveFilterRefreshInProgress{false};
+    bool m_resumeDrawTimerAfterFilter{false};
+
     /* flag for enabled / disabled status of plugins */
     bool pluginsEnabled;
+
+    /* flag for enabled / disabled status of filters */
+    bool filtersEnabled;
 
     /* keep the target version string submited by the target for internal use */
     QString target_version_string;
@@ -320,7 +338,7 @@ private:
     void loadPlugins();
     void updatePluginsECUList();
     void updatePlugins();
-    void updatePlugin(PluginItem *item);
+    bool updatePlugin(PluginItem *item);
     void versionString(const QDltMsg &msg);
     void pluginsAutoload(QString version);
 
@@ -328,6 +346,7 @@ private:
     void disconnectECU(EcuItem *ecuitem);
     void checkConnectionState();
     void read(EcuItem *ecuitem);
+    bool writeLiveMessage(EcuItem *ecuitem, QDltMsg &message);
     void updateIndex();
     void drawUpdatedView();
 
@@ -394,10 +413,11 @@ private:
      *
      */
     void ErrorMessage(QMessageBox::Icon level, QString title,  QString message);
+    void showPluginLoadConfigError(const QString& pluginName, const QString& error, bool silentMode);
 
     void clearSelection();
     void saveSelection();
-    void restoreSelection();
+    void restoreSelection(bool scrollToSelection = true);
     QList<int> previousSelection;
 
     /* default filters */
@@ -406,9 +426,21 @@ private:
     void writeDLTMessageToFile(const QByteArray& bufferHeader, std::string_view payload,
                                const EcuItem* ecuitem);
 
+    //File Splitting Settings
+    QStringList outputFilePath;
+    /* original PCAP/MF4 files shown in the status bar instead of the temporary DLT file */
+    QStringList importSourceNames;
+    QStringList importPendingNames; // files of the running import, committed to importSourceNames only on success
+    void setActiveLog(const QStringList &files);
+    void updateStatusFilename();
+    QPointer<QDltImporter> m_importer; // running import thread, if any
+    bool isImportRunning() const { return m_importer && m_importer->isRunning(); }
+    void startImport(const QStringList &files, bool clear);
 
 
-    void findFilteredLines();
+
+    //! Recomputes filterCountMap; returns false if the user cancelled the progress dialog.
+    bool findFilteredLines();
 
 
 protected:
@@ -427,6 +459,7 @@ private slots:
     void reloadLogFileFinishIndex();
     void reloadLogFileFinishFilter();
     void reloadLogFileFinishDefaultFilter();
+    void onIndexerRunFinished();
     void triggerPluginsAutoload();
 
     void onTableViewSelectionChanged(const QItemSelection & selected, const QItemSelection & deselected);
@@ -442,7 +475,7 @@ private slots:
     void on_tabExplore_fileOpenRequested(const QString &path);
     void on_tabExplore_fileAppendRequested(const QString &path);
     void on_tabExplore_filesOpenRequest(const QStringList &dltPaths);
-    void on_tabExplore_filesAppendRequest(const QStringList &mf4AndPcapPaths);
+    void on_tabExplore_filesAppendRequest(const QStringList &paths);
 
     void on_configWidget_itemSelectionChanged();
     void on_pluginWidget_itemSelectionChanged();
@@ -467,6 +500,7 @@ private slots:
     void on_actionAppend_triggered();
     void on_actionExport_triggered();
     void on_action_menuFile_DLTFilesize_triggered();
+    void on_actionSplitDLTFile_triggered(); //Split DLT Files
 
 
 public slots:
@@ -475,7 +509,7 @@ public slots:
     void SplitTriggered(QString fileName);
     void onOpenTriggered(QStringList filenames);
     void onSaveAsTriggered(QString fileName);
-    void on_action_menuFile_Clear_triggered();
+    bool on_action_menuFile_Clear_triggered();
     void on_action_menuFile_Quit_triggered();
     void on_actionFindNext();
     void mark_unmark_lines();
@@ -501,8 +535,8 @@ private slots:
     void on_action_menuProject_New_triggered();
 
     // Help methods
-    void on_action_menuHelp_Support_triggered();
     void on_action_menuHelp_Info_triggered();
+    void on_actionSubmit_Feedback_triggered();
     void on_action_menuHelp_Command_Line_triggered();
     void on_actionShortcuts_List_triggered();
     void on_actionCheck_For_Latest_Updates_triggered();
@@ -596,8 +630,6 @@ private slots:
     void on_actionDisconnectAll_triggered();
 
     // Config Items
-    void on_pluginsEnabled_toggled(bool checked);
-    void on_filtersEnabled_toggled(bool checked);
     void on_applyConfig_clicked();
     void on_tabWidget_currentChanged(int index);
 
@@ -607,14 +639,10 @@ private slots:
 
     void on_pushButtonDefaultFilterUpdateCache_clicked();
 
-    void on_checkBoxSortByTime_toggled(bool checked);
-    void on_checkBoxSortByTimestamp_toggled(bool checked);
-
     void on_actionMarker_triggered();
 
     void on_actionToggle_PluginsEnabled_triggered(bool checked);
     void on_actionToggle_FiltersEnabled_triggered(bool checked);
-
     void on_actionToggle_SortByTimeEnabled_triggered(bool checked);
     void on_actionSort_By_Timestamp_triggered(bool checked);
 

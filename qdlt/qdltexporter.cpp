@@ -11,7 +11,8 @@
 QDltExporter::QDltExporter(QDltFile *from, QString outputfileName, QDltPluginManager *pluginManager,
                            QDltExporter::DltExportFormat exportFormat,
                            QDltExporter::DltExportSelection exportSelection, QModelIndexList *selection, int _automaticTimeSettings,qlonglong _utcOffset,int _dst,char delimiter,QString signature,QObject *parent) :
-    QThread(parent)
+    QThread(parent),
+    messageStore(from)
 {
     size = 0;
     starting_index=0;
@@ -94,10 +95,6 @@ QByteArray QDltExporter::createDltMessage(const QDltMsg &msg, const QString &pay
     QByteArray out;
     out.append(reinterpret_cast<const char*>(&storage), sizeof(DltStorageHeader));
     out.append(headerAndPayload);
-
-    // Self-check: can we parse what we just generated?
-    QDltMsg checkMsg;
-    checkMsg.setMsg(out, true, true);
 
     return out;
 }
@@ -434,40 +431,59 @@ bool QDltExporter::finish()
 
 bool QDltExporter::getMsg(unsigned long int num,QDltMsg &msg,QByteArray &buf)
 {
-    bool result;
+    bool result = false;
     buf.clear();
     if(exportSelection == QDltExporter::SelectionAll)
     {
-        buf = from->getMsg(num);
-        if( true == buf.isEmpty())
+        const MessageId messageId = messageStore.messageIdForGlobalIndex(static_cast<int>(num));
+        if (messageId == kInvalidMessageId)
         {
-            qDebug() << "Buffer empty in" << __FILE__ << __LINE__;
+            qDebug() << "Message id resolution failed in" << __FILE__ << __LINE__;
             return false;
         }
-        result =  msg.setMsg(buf);
-        msg.setIndex(num);
+
+        result = messageStore.messageWithBytes(messageId, msg, buf, false);
+        if (!result)
+        {
+            qDebug() << "Failed to read message in" << __FILE__ << __LINE__;
+            return false;
+        }
+        msg.setIndex(static_cast<int>(num));
     }
     else if(exportSelection == QDltExporter::SelectionFiltered)
     {
-        buf = from->getMsgFilter(num);
-        if( true == buf.isEmpty())
+        const MessageId messageId = messageStore.messageIdForFilteredRow(static_cast<int>(num));
+        if (messageId == kInvalidMessageId)
         {
-            qDebug() << "Buffer empty in" << __FILE__ << __LINE__;
+            qDebug() << "Message id resolution failed in" << __FILE__ << __LINE__;
             return false;
         }
-        result =  msg.setMsg(buf);
-        msg.setIndex(from->getMsgFilterPos(num));
+
+        result = messageStore.messageWithBytes(messageId, msg, buf, false);
+        if (!result)
+        {
+            qDebug() << "Failed to read message in" << __FILE__ << __LINE__;
+            return false;
+        }
+        msg.setIndex(messageStore.globalIndexForMessageId(messageId));
     }
     else if(exportSelection == QDltExporter::SelectionSelected)
     {
-        buf = from->getMsgFilter(selectedRows[num]);
-        if( true == buf.isEmpty())
+        const int selectedRow = selectedRows[static_cast<int>(num)];
+        const MessageId messageId = messageStore.messageIdForFilteredRow(selectedRow);
+        if (messageId == kInvalidMessageId)
         {
-            qDebug() << "Buffer empty in" << __FILE__ << __LINE__;
+            qDebug() << "Message id resolution failed in" << __FILE__ << __LINE__;
             return false;
         }
-        result =  msg.setMsg(buf);
-        msg.setIndex(from->getMsgFilterPos(selectedRows[num]));
+
+        result = messageStore.messageWithBytes(messageId, msg, buf, false);
+        if (!result)
+        {
+            qDebug() << "Failed to read message in" << __FILE__ << __LINE__;
+            return false;
+        }
+        msg.setIndex(messageStore.globalIndexForMessageId(messageId));
     }
     else
     {
@@ -519,9 +535,9 @@ bool QDltExporter::exportMsg(unsigned long int num, QDltMsg &msg, QByteArray &bu
             if(exportSelection == QDltExporter::SelectionAll)
                 text += QString("%1 ").arg(num);
             else if(exportSelection == QDltExporter::SelectionFiltered)
-                text += QString("%1 ").arg(from->getMsgFilterPos(num));
+                text += QString("%1 ").arg(msg.getIndex());
             else if(exportSelection == QDltExporter::SelectionSelected)
-                text += QString("%1 ").arg(from->getMsgFilterPos(selectedRows[num]));
+                text += QString("%1 ").arg(msg.getIndex());
             else
                 return false;
             if( automaticTimeSettings == 0 )
@@ -565,9 +581,9 @@ bool QDltExporter::exportMsg(unsigned long int num, QDltMsg &msg, QByteArray &bu
         if(exportSelection == QDltExporter::SelectionAll)
             writeCSVLine(num, msg,to);
         else if(exportSelection == QDltExporter::SelectionFiltered)
-            writeCSVLine(from->getMsgFilterPos(num), msg,to);
+            writeCSVLine(msg.getIndex(), msg,to);
         else if(exportSelection == QDltExporter::SelectionSelected)
-            writeCSVLine(from->getMsgFilterPos(selectedRows[num]), msg,to);
+            writeCSVLine(msg.getIndex(), msg,to);
         else
             return false;
     }
@@ -579,9 +595,9 @@ bool QDltExporter::exportMsg(unsigned long int num, QDltMsg &msg, QByteArray &bu
         if(exportSelection == QDltExporter::SelectionAll)
             text += QString("%1").arg(num);
         else if(exportSelection == QDltExporter::SelectionFiltered)
-            text += QString("%1").arg(from->getMsgFilterPos(num));
+            text += QString("%1").arg(msg.getIndex());
         else if(exportSelection == QDltExporter::SelectionSelected)
-            text += QString("%1").arg(from->getMsgFilterPos(selectedRows[num]));
+            text += QString("%1").arg(msg.getIndex());
         else
             return false;
 
@@ -695,7 +711,29 @@ void QDltExporter::exportMessages()
         {
             //FIXME: The following does not work for non verbose messages, must be fixed
             if(pluginManager)
-                pluginManager->decodeMsg(msg,silentMode);
+            {
+                QDltMsg decoded;
+                const bool decodeEnabled = true;
+                const int index = msg.getIndex();
+                const bool hasGlobalIndex = (from != nullptr) && index >= 0;
+                // Export is a strict single forward pass; no message is ever revisited,
+                // so bypass the shared cache's locking/bookkeeping entirely (see finding 3.8).
+                if (hasGlobalIndex && decodeCacheService.message(from,
+                                                                 pluginManager,
+                                                                 index,
+                                                                 decodeEnabled,
+                                                                 silentMode,
+                                                                 decoded,
+                                                                 true,
+                                                                 true))
+                {
+                    msg = decoded;
+                }
+                else
+                {
+                    (void)decodeCacheService.decode(pluginManager, silentMode, msg);
+                }
+            }
             if (exportFormat == QDltExporter::FormatDltDecoded)
             {
                 msg.setNumberOfArguments(msg.sizeArguments());

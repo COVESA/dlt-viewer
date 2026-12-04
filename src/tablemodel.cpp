@@ -26,8 +26,10 @@
 #include "dltuiutils.h"
 #include "dlt_protocol.h"
 #include "qdltoptmanager.h"
+#include "indexservice.h"
+#include "qdltfileprojection.h"
 
-TableModel::TableModel(const QString & /*data*/, QObject *parent)
+CTableModel::CTableModel(const QString & /*data*/, QObject *parent)
      : QAbstractTableModel(parent)
  {
      qfile = NULL;
@@ -37,14 +39,16 @@ TableModel::TableModel(const QString & /*data*/, QObject *parent)
      emptyForceFlag = false;
      loggingOnlyMode = false;
      searchhit = -1;
+     m_lastKnownRowCount = -1;
+     m_lastKnownColumnCount = -1;
  }
 
- TableModel::~TableModel()
+ CTableModel::~CTableModel()
  {
 
  }
 
- int TableModel::columnCount(const QModelIndex & /*parent*/) const
+ int CTableModel::columnCount(const QModelIndex & /*parent*/) const
  {
      if (!project || !project->settings)
          return DLT_VIEWER_COLUMN_COUNT;
@@ -52,7 +56,7 @@ TableModel::TableModel(const QString & /*data*/, QObject *parent)
  }
 
 
- QVariant TableModel::data(const QModelIndex &index, int role) const
+ QVariant CTableModel::data(const QModelIndex &index, int role) const
  {
      if (!index.isValid())
      {
@@ -76,21 +80,42 @@ TableModel::TableModel(const QString & /*data*/, QObject *parent)
          return FieldNames::getColumnAlignment((FieldNames::Fields)index.column(),project->settings);
      }
 
-     long int filterposindex = qfile->getMsgFilterPos(index.row());
+    const int filterposindex = resolveGlobalIndexForRow(index.row());
+    if (filterposindex < 0)
+    {
+        return QVariant();
+    }
 
      std::optional<QDltMsg> msg;
-     if (m_cache.exists(index.row())) {
-         msg = m_cache.get(index.row());
-     } else {
-         QDltMsg omsg;
-         if (bool success = qfile->getMsg(filterposindex, omsg); success) {
-            msg = std::make_optional(omsg);
-            if (QDltSettingsManager::getInstance()->value("startup/pluginsEnabled", true).toBool()) {
-                pluginManager->decodeMsg(*msg, !QDltOptManager::getInstance()->issilentMode());
-            }
-         }
+     QDltMsg omsg;
+     const bool decodeEnabled = QDltSettingsManager::getInstance()->value("startup/pluginsEnabled", true).toBool();
+     const int triggeredByUser = !QDltOptManager::getInstance()->issilentMode();
+     const std::uint64_t pipelineGeneration = pluginManager ? pluginManager->decodePipelineGeneration() : 0;
 
-         m_cache.put(index.row(), msg);
+    // Reuse the last decoded row across the multiple roles/columns Qt requests
+    // per paint pass instead of re-entering the shared, mutex-protected cache.
+    if (m_lastRowCacheValid &&
+        m_lastRowCacheGlobalIndex == filterposindex &&
+        m_lastRowCacheDecodeEnabled == decodeEnabled &&
+        m_lastRowCacheTriggeredByUser == triggeredByUser &&
+        m_lastRowCachePipelineGeneration == pipelineGeneration)
+    {
+        msg = std::make_optional(m_lastRowCacheMsg);
+    }
+    else if (m_decodeCacheService && m_decodeCacheService->message(qfile,
+                                     pluginManager,
+                                     filterposindex,
+                                     decodeEnabled,
+                                     triggeredByUser,
+                                     omsg,
+                                     true)) {
+         msg = std::make_optional(omsg);
+         m_lastRowCacheGlobalIndex = filterposindex;
+         m_lastRowCacheDecodeEnabled = decodeEnabled;
+         m_lastRowCacheTriggeredByUser = triggeredByUser;
+         m_lastRowCachePipelineGeneration = pipelineGeneration;
+         m_lastRowCacheMsg = omsg;
+         m_lastRowCacheValid = true;
      }
 
      if (role == Qt::DisplayRole)
@@ -272,10 +297,24 @@ TableModel::TableModel(const QString & /*data*/, QObject *parent)
         QString visu_data = msg->toStringPayload().simplified().remove(QChar::Null);
         if((QDltSettingsManager::getInstance()->value("startup/filtersEnabled", true).toBool()))
         {
-            for(int num = 0; num < project->filter->topLevelItemCount (); num++) {
-                FilterItem *item = (FilterItem*)project->filter->topLevelItem(num);
+            auto applyRegexReplace = [&visu_data](QTreeWidgetItem *treeItem) {
+                if(treeItem->type() == filtergroup_type)
+                    return;
+                FilterItem *item = static_cast<FilterItem*>(treeItem);
                 if(item->checkState(0) == Qt::Checked && item->filter.enableRegexSearchReplace) {
                     visu_data.replace(QRegularExpression(item->filter.regex_search), item->filter.regex_replace);
+                }
+            };
+            for(int num = 0; num < project->filter->topLevelItemCount (); num++) {
+                QTreeWidgetItem *topItem = project->filter->topLevelItem(num);
+                if(topItem->type() == filtergroup_type)
+                {
+                    for(int c = 0; c < topItem->childCount(); c++)
+                        applyRegexReplace(topItem->child(c));
+                }
+                else
+                {
+                    applyRegexReplace(topItem);
                 }
             }
         }
@@ -286,7 +325,7 @@ TableModel::TableModel(const QString & /*data*/, QObject *parent)
      return QVariant();
  }
 
-QVariant TableModel::headerData(int section, Qt::Orientation orientation,
+QVariant CTableModel::headerData(int section, Qt::Orientation orientation,
                                 int role) const
 {    
     if (orientation == Qt::Horizontal)
@@ -312,7 +351,7 @@ QVariant TableModel::headerData(int section, Qt::Orientation orientation,
     return QVariant();
 }
 
- int TableModel::rowCount(const QModelIndex & /*parent*/) const
+ int CTableModel::rowCount(const QModelIndex & /*parent*/) const
  {
      if(true == emptyForceFlag)
          return 0;
@@ -322,49 +361,166 @@ QVariant TableModel::headerData(int section, Qt::Orientation orientation,
          return qfile->sizeFilter();
  }
 
- void TableModel::modelChanged()
+ void CTableModel::modelChanged()
  {
-     if(true == emptyForceFlag)
-     {
-         index(0, 1);
-         index(qfile->sizeFilter()-1, 0);
-         index(qfile->sizeFilter()-1, columnCount() - 1);
-     }
-     else
-     {
-         index(0, 1);
-         index(0, 0);
-         index(0, columnCount() - 1);
-     }
+     const int previousRowCount = (m_lastKnownRowCount < 0) ? 0 : m_lastKnownRowCount;
+     const int currentRowCount = rowCount();
+     const int currentColumnCount = columnCount();
+     const bool firstModelNotification = (m_lastKnownColumnCount < 0);
+     const bool structuralInvalidation = firstModelNotification ||
+                                         (m_lastKnownColumnCount != currentColumnCount) ||
+                                         (previousRowCount != currentRowCount);
 
      /* last search index must be deleted because model changed */
      lastSearchIndex = -1;
 
-     emit(layoutChanged());
+    // Invalidate row-dependent caches because row count alone is not a valid cache identity.
+     invalidateMessageCaches(true);
+
+     if (structuralInvalidation)
+     {
+         beginResetModel();
+         endResetModel();
+     }
+     else
+     {
+         notifyModelDelta(currentRowCount, currentColumnCount);
+     }
+
+     m_lastKnownRowCount = currentRowCount;
+     m_lastKnownColumnCount = currentColumnCount;
  }
 
-int TableModel::setManualMarker(QList<unsigned long int> selectedRows, QColor hlcolor) //used in mainwindow
+ void CTableModel::refreshVisualData()
+ {
+    notifyModelDelta(rowCount(), columnCount());
+ }
+
+ void CTableModel::liveDataAppended()
+ {
+     const int previousRowCount = (m_lastKnownRowCount < 0) ? 0 : m_lastKnownRowCount;
+     const int currentRowCount = rowCount();
+     const int currentColumnCount = columnCount();
+     const bool firstModelNotification = (m_lastKnownColumnCount < 0);
+
+     /* last search index must be deleted because model changed */
+     lastSearchIndex = -1;
+
+    // Projection cache is extended incrementally in resolveGlobalIndexForRow() instead of being
+    // cleared here, so scrolling/selecting during live logging doesn't pay a full rebuild per tick.
+
+     if(firstModelNotification || m_lastKnownColumnCount != currentColumnCount || currentRowCount < previousRowCount)
+     {
+         if (m_decodeCacheService)
+             m_decodeCacheService->clearForFile(qfile);
+         beginResetModel();
+         endResetModel();
+     }
+    else
+    {
+        if(currentRowCount != previousRowCount)
+        {
+            emit layoutChanged();
+        }
+        else
+        {
+            notifyModelDelta(currentRowCount, currentColumnCount);
+        }
+    }
+
+     m_lastKnownRowCount = currentRowCount;
+     m_lastKnownColumnCount = currentColumnCount;
+ }
+
+void CTableModel::invalidateMessageCaches(bool clearDecodedMessages)
+{
+    m_filteredProjectionCache.clear();
+    m_lastRowCacheValid = false;
+
+    if (clearDecodedMessages && m_decodeCacheService)
+        m_decodeCacheService->clearForFile(qfile);
+}
+
+void CTableModel::notifyModelDelta(int currentRowCount, int currentColumnCount)
+{
+    if (currentRowCount > 0 && currentColumnCount > 0)
+    {
+        const QModelIndex topLeft = index(0, 0);
+        const QModelIndex bottomRight = index(currentRowCount - 1, currentColumnCount - 1);
+        emit dataChanged(topLeft, bottomRight);
+    }
+}
+
+int CTableModel::resolveGlobalIndexForRow(int row) const
+{
+    if (!qfile || row < 0)
+        return -1;
+    // Filter is OFF
+    if (!qfile->isFilter())
+    {
+        if (row >= qfile->size())
+            return -1;
+        return row;
+    }
+    // Filter is ON
+    const auto currentFilterSize = static_cast<std::vector<int>::size_type>(qfile->sizeFilter());
+    if (m_filteredProjectionCache.size() != currentFilterSize)
+    {
+        // Live logging only ever appends to the filtered index (manual markers, the one case
+        // that can reorder it, are forced empty while live logging is active), so extend the
+        // existing snapshot instead of paying a full O(n) rebuild on every redraw tick.
+        bool extended = false;
+        if (currentFilterSize > m_filteredProjectionCache.size() && !m_filteredProjectionCache.empty())
+        {
+            const auto oldSize = m_filteredProjectionCache.size();
+            const QVector<qint64> filterTail = qfile->getIndexFilterTail(static_cast<int>(oldSize) - 1);
+            const auto expectedTailSize = currentFilterSize - oldSize + 1;
+            if (static_cast<std::vector<int>::size_type>(filterTail.size()) == expectedTailSize
+                && filterTail.front() == m_filteredProjectionCache.back())
+            {
+                m_filteredProjectionCache.reserve(currentFilterSize);
+                for (auto i = std::size_t{1}; i < filterTail.size(); ++i)
+                    m_filteredProjectionCache.push_back(static_cast<int>(filterTail.at(static_cast<int>(i))));
+                extended = true;
+            }
+        }
+
+        if (!extended)
+        {
+            CIndexService indexService;
+            m_filteredProjectionCache =
+                indexService.snapshotProjection(buildActiveFilteredProjection(qfile));
+        }
+    }
+
+    if (static_cast<std::vector<int>::size_type>(row) < m_filteredProjectionCache.size())
+        return m_filteredProjectionCache.at(row);
+
+    return -1;
+}
+
+int CTableModel::setManualMarker(QList<unsigned long int> selectedRows, QColor hlcolor) //used in mainwindow
 {
 manualMarkerColor = hlcolor;
 this->selectedMarkerRows = selectedRows;
 return 0;
 }
 
-int TableModel::setMarker(long int lineindex, QColor hlcolor)
+int CTableModel::setMarker(long int lineindex, QColor hlcolor)
 {
   searchhit_higlightColor = hlcolor;
   searchhit = lineindex;
   return 0;
 }
 
-QColor TableModel::searchBackgroundColor() const
+QColor CTableModel::searchBackgroundColor() const
 {
     QString color = QDltSettingsManager::getInstance()->value("other/searchResultColor", QString("#00AAFF")).toString();
     QColor hlColor(color);
     return hlColor;
 }
 
-void HtmlDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const
+void CHtmlDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const
 {
     QStyleOptionViewItem optionV4 = option;
     initStyleOption(&optionV4, index);
@@ -393,7 +549,7 @@ void HtmlDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option, 
 
 }
 
-QSize HtmlDelegate::sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const
+QSize CHtmlDelegate::sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const
 {
     QStyleOptionViewItem optionV4 = option;
     initStyleOption(&optionV4, index);
@@ -404,7 +560,7 @@ QSize HtmlDelegate::sizeHint(const QStyleOptionViewItem &option, const QModelInd
     return QSize(doc.idealWidth(), doc.size().height());
 }
 
-QColor TableModel::getMsgBackgroundColor(const std::optional<QDltMsg>& msg, int index, long int filterposindex) const
+QColor CTableModel::getMsgBackgroundColor(const std::optional<QDltMsg>& msg, int index, long int filterposindex) const
 {
     /* first check manual markers with highest priority */
     if ( selectedMarkerRows.contains(filterposindex) )
@@ -424,7 +580,7 @@ QColor TableModel::getMsgBackgroundColor(const std::optional<QDltMsg>& msg, int 
        return color;
     }
 
-    if(lastSearchIndex != -1 && filterposindex == qfile->getMsgFilterPos(lastSearchIndex))
+    if(lastSearchIndex != -1 && filterposindex == resolveGlobalIndexForRow(lastSearchIndex))
     {
         return searchBackgroundColor();
     }
@@ -461,7 +617,7 @@ QColor TableModel::getMsgBackgroundColor(const std::optional<QDltMsg>& msg, int 
     return brushColor; // this is the default background color
 }
 
-QString TableModel::getToolTipForFields(FieldNames::Fields cn)
+QString CTableModel::getToolTipForFields(FieldNames::Fields cn)
 {
     switch(cn){
     case(FieldNames::Time): return "Detailed representation of time and date when the log entry was recorded";
@@ -470,7 +626,7 @@ QString TableModel::getToolTipForFields(FieldNames::Fields cn)
     }
 }
 
-bool TableModel::eventFilter(QObject *obj, QEvent *event) {
+bool CTableModel::eventFilter(QObject *obj, QEvent *event) {
     if(event->type() == QEvent::Enter || event->type() == QEvent::Leave){
         QHeaderView *header = qobject_cast<QHeaderView*>(obj);
         if(header){

@@ -260,6 +260,31 @@ ApplicationItem *EcuItem::find(const QString &apid) const {
     return nullptr;
 }
 
+int EcuItem::liveLogLevelForContext(const QString &apid, const QString &ctid) const
+{
+    int level = liveLogLevel;
+    if(auto *appitem = find(apid))
+    {
+        if(appitem->liveLogLevel != QDltMsg::DltLogUnknown)
+        {
+            level = appitem->liveLogLevel;
+        }
+        for(int i = 0; i < appitem->childCount(); ++i)
+        {
+            const auto *context = static_cast<ContextItem *>(appitem->child(i));
+            if(context->id == ctid)
+            {
+                if(context->liveLogLevel != QDltMsg::DltLogUnknown)
+                {
+                    level = context->liveLogLevel;
+                }
+                break;
+            }
+        }
+    }
+    return level;
+}
+
 ApplicationItem::ApplicationItem(QTreeWidgetItem *parent)
     : QTreeWidgetItem(parent,application_type)
 {
@@ -1250,12 +1275,18 @@ bool Project::LoadFilter(QString filename, bool replace)
     {
         if(QDltOptManager::getInstance()->issilentMode() == false)
         {
-            QMessageBox::critical(0, QString("DLT Viewer"),
-                QString("Loading DLT filter file failed:\n%1").arg(QDir::toNativeSeparators(filename)));
+            QMessageBox msgBox(
+                QMessageBox::Critical,
+                QString("DLT Viewer"),
+                QString("Loading DLT filter file failed:\n%1").arg(QDir::toNativeSeparators(filename)),
+                QMessageBox::Ok);
+            msgBox.setDetailedText(file.errorString());
+            msgBox.exec();
         }
         else
         {
-            qDebug() << "Loading" << QDir::toNativeSeparators(filename) << "DLT filter file failed!";
+            qDebug() << "Loading" << QDir::toNativeSeparators(filename) << "DLT filter file failed!"
+                     << file.errorString();
         }
         return false;
     }
@@ -1317,11 +1348,22 @@ bool Project::LoadFilter(QString filename, bool replace)
 
     if(xml.hasError())
     {
+        const QString parseError = QString("%1 (line %2, column %3)")
+                .arg(xml.errorString()).arg(xml.lineNumber()).arg(xml.columnNumber());
         if(QDltOptManager::getInstance()->issilentMode() == false)
         {
-            QMessageBox::warning(0, QString("DLT Viewer"),
-                QString("Error parsing filter file:\n%1\nLine: %2")
-                    .arg(xml.errorString()).arg(xml.lineNumber()));
+            QMessageBox msgBox(
+                QMessageBox::Critical,
+                QString("DLT Viewer"),
+                QString("Loading DLT filter file failed:\n%1").arg(QDir::toNativeSeparators(filename)),
+                QMessageBox::Ok);
+            msgBox.setDetailedText(parseError);
+            msgBox.exec();
+        }
+        else
+        {
+            qDebug() << "Loading" << QDir::toNativeSeparators(filename) << "DLT filter file failed!"
+                     << parseError;
         }
         delete filteritem;
         delete filtergroupitem;

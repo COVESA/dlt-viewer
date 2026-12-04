@@ -18,6 +18,7 @@
  */
 
 #include "filtergrouplogs.h"
+#include "qdltfileprojection.h"
 #include <algorithm>
 #include <QMimeData>
 #include <QTreeView>
@@ -55,6 +56,8 @@
 #include <QDirIterator>
 #include <QThread>
 #include <QTableWidget>
+#include <QToolButton>
+#include <QPainter>
 
 #if defined(_MSC_VER)
 #include <io.h>
@@ -69,6 +72,7 @@
 #include "plugindialog.h"
 #include "settingsdialog.h"
 #include "injectiondialog.h"
+#include "feedbacksubmission.h"
 #include "version.h"
 #include "dltfileutils.h"
 #include "dltuiutils.h"
@@ -79,29 +83,36 @@
 #include "tablemodel.h"
 #include "qdltoptmanager.h"
 #include "qdltctrlmsg.h"
+#include "qdltfileprojection.h"
 #include <qdltmsgwrapper.h>
 #include "ecutree.h"
 #include "updatechecker.h"
+#include "filespliting.h"
+
 
 MainWindow::MainWindow(QWidget *parent) :
     QMainWindow(parent),
     ui(new Ui::MainWindow),
     timer(this),
     qcontrol(this),
-    crlfFilterWindow(nullptr),
+    m_crlfFilterWindow(nullptr),
     pulseButtonColor(255, 40, 40),
     isSearchOngoing(false)
 {
 
     dltIndexer = NULL;
+    // updateIndex() runs on every update of a live connection. Only print its progress for command line conversions.
+    qfile.setProgressOutputEnabled(QDltOptManager::getInstance()->isCommandlineMode());
     settings = QDltSettingsManager::getInstance();
     ui->setupUi(this);
     ui->enableConfigFrame->setVisible(false);
     setAcceptDrops(true);
 
+    setupSortByTimestampToolbarButton();
+
     target_version_string = "";
 
-    searchDlg->loadSearchHistoryList(searchHistory);
+    m_searchDlg->loadSearchHistoryList(searchHistory);
     filterIsChanged = false;
 
     initState();
@@ -174,6 +185,10 @@ MainWindow::MainWindow(QWidget *parent) :
     }
 
     /* auto connect */
+    // Redraw only when new data actually arrived (armed from updateIndex()), not on a fixed poll.
+    drawTimer.setSingleShot(true);
+    connect(&drawTimer, &QTimer::timeout, this, &MainWindow::drawUpdatedView);
+
     if( (settings->autoConnect != 0) ) // in convertion mode we do not need any connection ...)
     {
         connectAll();
@@ -188,11 +203,16 @@ MainWindow::MainWindow(QWidget *parent) :
     /* update plugins again to hide plugins shown before after restoreState */
     updatePlugins();
 
-    /*sync checkboxes with action toolbar*/
-    ui->actionToggle_FiltersEnabled->setChecked(ui->filtersEnabled->isChecked());
-    ui->actionToggle_PluginsEnabled->setChecked(ui->pluginsEnabled->isChecked());
-    ui->actionToggle_SortByTimeEnabled->setChecked(ui->checkBoxSortByTime->isChecked());
-    ui->actionSort_By_Timestamp->setChecked(ui->checkBoxSortByTimestamp->isChecked());
+    /* sync toolbar with persisted state */
+    ui->actionToggle_FiltersEnabled->setChecked(filtersEnabled);
+    ui->actionToggle_PluginsEnabled->setChecked(pluginsEnabled);
+
+    const bool sortByTimeEnabled = QDltSettingsManager::getInstance()->value("startup/sortByTimeEnabled", false).toBool();
+    const bool sortByTimestampEnabled = QDltSettingsManager::getInstance()->value("startup/sortByTimestampEnabled", false).toBool();
+    ui->actionToggle_SortByTimeEnabled->setEnabled(filtersEnabled);
+    ui->actionToggle_SortByTimeEnabled->setChecked(filtersEnabled && sortByTimeEnabled);
+    ui->actionSort_By_Timestamp->setEnabled(filtersEnabled);
+    ui->actionSort_By_Timestamp->setChecked(filtersEnabled && sortByTimestampEnabled);
     ui->actionProject->setChecked(ui->dockWidgetContents->isVisible());
     ui->actionSearch_Results->setChecked(ui->dockWidgetSearchIndex->isVisible());
 
@@ -202,6 +222,63 @@ MainWindow::MainWindow(QWidget *parent) :
         this->setWindowState(Qt::WindowMinimized);
     }
 
+}
+
+void MainWindow::setupSortByTimestampToolbarButton()
+{
+    if(!ui || !ui->mainToolBar || !ui->actionSort_By_Timestamp)
+    {
+        return;
+    }
+
+    ui->actionSort_By_Timestamp->setIconVisibleInMenu(true);
+
+    QToolBar* toolbar = ui->mainToolBar;
+    QAction* action = ui->actionSort_By_Timestamp;
+
+    // Build a two-state icon: full opacity when ON (checked), faded when OFF (unchecked)
+    {
+        QPixmap normalPix(":/toolbar/png/sort-ts.png");
+
+        if(!normalPix.isNull())
+        {
+            QPixmap fadedPix(normalPix.size());
+            fadedPix.fill(Qt::transparent);
+            QPainter painter(&fadedPix);
+            painter.setOpacity(0.35);
+            painter.drawPixmap(0, 0, normalPix);
+            painter.end();
+
+            QIcon icon;
+            icon.addPixmap(normalPix, QIcon::Normal, QIcon::On);
+            icon.addPixmap(fadedPix,  QIcon::Normal, QIcon::Off);
+            action->setIcon(icon);
+        }
+    }
+
+    const QList<QAction*> toolbarActions = toolbar->actions();
+    int index = toolbarActions.indexOf(action);
+    QAction* beforeAction = nullptr;
+    if(index >= 0 && index + 1 < toolbarActions.size())
+    {
+        beforeAction = toolbarActions.at(index + 1);
+    }
+
+    if(index < 0)
+    {
+        return;
+    }
+
+    toolbar->removeAction(action);
+
+    auto* button = new QToolButton(toolbar);
+    button->setDefaultAction(action);
+    button->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    button->setAutoRaise(true);
+    button->setFocusPolicy(Qt::NoFocus);
+    button->setAccessibleName(action->text());
+
+    toolbar->insertWidget(beforeAction, button);
 }
 
 MainWindow::~MainWindow()
@@ -264,12 +341,12 @@ MainWindow::~MainWindow()
 
     QDltSettingsManager::close();
     delete ui;
-    delete tableModel;
-    delete searchDlg;
+    delete m_tableModel;
+    delete m_searchDlg;
     delete dltIndexer;
     delete m_shortcut_searchnext;
     delete m_shortcut_searchprev;
-    delete crlfFilterWindow;
+    delete m_crlfFilterWindow;
 }
 
 void MainWindow::initState()
@@ -372,10 +449,14 @@ void MainWindow::initState()
     updateRecentFiltersActions();
 
     /* initialise DLT file handling */
-    tableModel = new TableModel("Hello Tree");
-    tableModel->qfile = &qfile;
-    tableModel->project = &project;
-    tableModel->pluginManager = &pluginManager;
+    m_tableModel = new CTableModel("Hello Tree");
+    m_tableModel->qfile = &qfile;
+    m_tableModel->project = &project;
+    m_tableModel->pluginManager = &pluginManager;
+    m_tableModel->setDecodeCacheService(&m_decodeCacheService);
+
+    /* Bind m_messageStore adapter to the active QDltFile */
+    m_messageStore.setFile(&qfile);
 
     /* initialise project configuration */
     project.ecu = ui->configWidget;
@@ -501,19 +582,19 @@ void MainWindow::initView()
     on_actionDefault_Filter_Reload_triggered();
 
     /* set table size and en */
-    ui->tableView->setModel(tableModel);
+    ui->tableView->setModel(m_tableModel);
 
     // Keep marked-row traversal cache in sync with model changes.
-    connect(tableModel, &QAbstractItemModel::modelReset, this, &MainWindow::invalidateMarkedRowCache);
-    connect(tableModel, &QAbstractItemModel::layoutChanged, this, &MainWindow::invalidateMarkedRowCache);
-    connect(tableModel, &QAbstractItemModel::rowsInserted, this, &MainWindow::invalidateMarkedRowCache);
-    connect(tableModel, &QAbstractItemModel::rowsRemoved, this, &MainWindow::invalidateMarkedRowCache);
+    connect(m_tableModel, &QAbstractItemModel::modelReset, this, &MainWindow::invalidateMarkedRowCache);
+    connect(m_tableModel, &QAbstractItemModel::layoutChanged, this, &MainWindow::invalidateMarkedRowCache);
+    connect(m_tableModel, &QAbstractItemModel::rowsInserted, this, &MainWindow::invalidateMarkedRowCache);
+    connect(m_tableModel, &QAbstractItemModel::rowsRemoved, this, &MainWindow::invalidateMarkedRowCache);
 
     QHeaderView *header = ui->tableView->horizontalHeader();
-    header->installEventFilter(tableModel);
+    header->installEventFilter(m_tableModel);
 
     /* For future use enable HTML View in Table */
-    //HtmlDelegate* delegate = new HtmlDelegate();
+    //CHtmlDelegate* delegate = new CHtmlDelegate();
     //ui->tableView->setItemDelegate(delegate);
     //ui->tableView->setItemDelegateForColumn(FieldNames::Payload,delegate);
 
@@ -523,9 +604,7 @@ void MainWindow::initView()
       ui->tableView->setColumnWidth(col,FieldNames::getColumnWidth((FieldNames::Fields)col,settings));
     }
 
-    // Some decoder-plugins can create very long payloads, which in turn severly impact performance
-    // So set some limit on what is displayed in the tableview. All details are always available
-    // using the message viewer-plugin
+    // Limit very long decoder payloads in the table; full details remain available in the message viewer.
     ui->tableView->horizontalHeader()->setMaximumSectionSize(5000);
 
     // set initial file explorer view
@@ -591,15 +670,15 @@ void MainWindow::initView()
 
     /* Create search text box */
     searchInput = new SearchForm;
-    connect(searchInput, &SearchForm::abortSearch, searchDlg, &SearchDialog::abortSearch);
-    searchDlg->appendLineEdit(searchInput->input());
+    connect(searchInput, &SearchForm::abortSearch, m_searchDlg, &CSearchDialog::abortSearch);
+    m_searchDlg->appendLineEdit(searchInput->input());
     searchInput->loadComboBoxSearchHistory();
 
-    connect(searchInput->input(), SIGNAL(textChanged(QString)),searchDlg,SLOT(textEditedFromToolbar(QString)));
+    connect(searchInput->input(), SIGNAL(textChanged(QString)),m_searchDlg,SLOT(textEditedFromToolbar(QString)));
     connect(searchInput->input(), SIGNAL(returnPressed()), this, SLOT(on_actionFindNext()));
-    connect(searchInput->input(), SIGNAL(returnPressed()),searchDlg,SLOT(findNextClicked()));
-    connect(searchDlg, SIGNAL(searchProgressChanged(bool)), this, SLOT(onSearchProgressChanged(bool)));
-    connect(searchDlg, &SearchDialog::searchProgressValueChanged, this, [this](int progress){
+    connect(searchInput->input(), SIGNAL(returnPressed()),m_searchDlg,SLOT(findNextClicked()));
+    connect(m_searchDlg, SIGNAL(searchProgressChanged(bool)), this, SLOT(onSearchProgressChanged(bool)));
+    connect(m_searchDlg, &CSearchDialog::searchProgressValueChanged, this, [this](int progress){
         searchInput->setProgress(progress);
     });
     connect(settingsDlg, SIGNAL(FilterPathChanged()), this, SLOT(on_actionDefault_Filter_Reload_triggered()));
@@ -627,6 +706,10 @@ void MainWindow::initView()
     connect(applyConfig, SIGNAL(triggered()), this, SLOT(on_applyConfig_clicked()));
     addAction(applyConfig);
 
+    /* The toolbar/menu "Apply Configuration" action is a separate QAction from the
+     * shortcut above and from the applyConfig button, so it needs its own connection. */
+    connect(ui->actionApply_Configuration, SIGNAL(triggered()), this, SLOT(on_applyConfig_clicked()));
+
     /* Add shortcut to add filter */
     QAction *addFilter = new QAction(this);
     addFilter->setShortcut((Qt::SHIFT | Qt::CTRL) | Qt::Key_A);
@@ -642,21 +725,21 @@ void MainWindow::initSignalConnections()
     {
         searchHistoryActs[i] = new QAction(this);
         searchHistoryActs[i]->setVisible(false);
-        connect(searchHistoryActs[i], SIGNAL(triggered()), searchDlg, SLOT(loadSearchHistory()));
+        connect(searchHistoryActs[i], SIGNAL(triggered()), m_searchDlg, SLOT(loadSearchHistory()));
         ui->menuHistory->addAction(searchHistoryActs[i]);
     }
 
     /* Connect RegExp settings from and to search dialog */
-    connect(m_searchActions.at(ToolbarPosition::Regexp), SIGNAL(toggled(bool)), searchDlg->regexpCheckBox, SLOT(setChecked(bool)));
-    connect(searchDlg->regexpCheckBox, SIGNAL(toggled(bool)), m_searchActions.at(ToolbarPosition::Regexp), SLOT(setChecked(bool)));
+    connect(m_searchActions.at(ToolbarPosition::Regexp), SIGNAL(toggled(bool)), m_searchDlg->regexpCheckBox, SLOT(setChecked(bool)));
+    connect(m_searchDlg->regexpCheckBox, SIGNAL(toggled(bool)), m_searchActions.at(ToolbarPosition::Regexp), SLOT(setChecked(bool)));
 
     /* Connect previous and next buttons to search dialog slots */
-    connect(m_searchActions.at(ToolbarPosition::FindPrevious), SIGNAL(triggered()), searchDlg, SLOT(findPreviousClicked()));
-    connect(m_searchActions.at(ToolbarPosition::FindNext), SIGNAL(triggered()), searchDlg, SLOT(findNextClicked()));
+    connect(m_searchActions.at(ToolbarPosition::FindPrevious), SIGNAL(triggered()), m_searchDlg, SLOT(findPreviousClicked()));
+    connect(m_searchActions.at(ToolbarPosition::FindNext), SIGNAL(triggered()), m_searchDlg, SLOT(findNextClicked()));
     connect(m_searchActions.at(ToolbarPosition::FindNext), SIGNAL(triggered()), this, SLOT(on_actionFindNext()));
 
     /* Connect Search dialog find to action History */
-    connect(searchDlg,SIGNAL(addActionHistory()),this,SLOT(onAddActionToHistory()));
+    connect(m_searchDlg,SIGNAL(addActionHistory()),this,SLOT(onAddActionToHistory()));
 
     /* Insert search text box to search toolbar, before previous button */
 
@@ -665,14 +748,14 @@ void MainWindow::initSignalConnections()
 
     /* adding shortcuts - regard: in the search window, the signal is caught by another way, this here only catches the keys when main window is active */
     m_shortcut_searchnext = new QShortcut(QKeySequence("F3"), this);
-    connect(m_shortcut_searchnext, &QShortcut::activated, searchDlg, &SearchDialog::findNextClicked);
+    connect(m_shortcut_searchnext, &QShortcut::activated, m_searchDlg, &CSearchDialog::findNextClicked);
     m_shortcut_searchprev = new QShortcut(QKeySequence("F2"), this);
-    connect(m_shortcut_searchprev, &QShortcut::activated, searchDlg, &SearchDialog::findPreviousClicked);
+    connect(m_shortcut_searchprev, &QShortcut::activated, m_searchDlg, &CSearchDialog::findPreviousClicked);
 
     connect(ui->tableView->horizontalHeader(), SIGNAL(sectionDoubleClicked(int)), this, SLOT(sectionInTableDoubleClicked(int)));
 
     //for search result table
-    connect(searchDlg, SIGNAL(refreshedSearchIndex()), this, SLOT(searchTableRenewed()));
+    connect(m_searchDlg, SIGNAL(refreshedSearchIndex()), this, SLOT(searchTableRenewed()));
     connect( m_searchresultsTable, SIGNAL( doubleClicked (QModelIndex) ), this, SLOT( searchtable_cellSelected( QModelIndex ) ) );
     connect( m_searchresultsTable->selectionModel(), &QItemSelectionModel::selectionChanged, this, &MainWindow::onSearchresultsTableSelectionChanged );
 
@@ -698,18 +781,23 @@ void MainWindow::initSearchTable()
 {
 
     //init search Dialog
-    searchDlg = new SearchDialog(this);
-    searchDlg->file = &qfile;
-    searchDlg->table = ui->tableView;
-    searchDlg->pluginManager = &pluginManager;
+    m_searchDlg = new CSearchDialog(this);
+    m_searchDlg->file = &qfile;
+    m_searchDlg->table = ui->tableView;
+    m_searchDlg->pluginManager = &pluginManager;
+    m_searchDlg->setDecodeCacheService(&m_decodeCacheService);
 
     /* initialise DLT Search handling */
-    m_searchtableModel = new SearchTableModel("Search Index Mainwindow");
+    m_searchtableModel = new CSearchTableModel();
     m_searchtableModel->qfile = &qfile;
     m_searchtableModel->project = &project;
     m_searchtableModel->pluginManager = &pluginManager;
+    m_searchtableModel->m_decodeCacheService = &m_decodeCacheService;
 
-    searchDlg->registerSearchTableModel(m_searchtableModel);
+    /* Ensure m_messageStore adapter is pointing at the same QDltFile instance */
+    m_messageStore.setFile(&qfile);
+
+    m_searchDlg->registerSearchTableModel(m_searchtableModel);
 
     m_searchresultsTable = ui->tableView_SearchIndex;
     m_searchresultsTable->setModel(m_searchtableModel);
@@ -744,24 +832,41 @@ void MainWindow::initFileHandling()
     connect(dltIndexer, SIGNAL(finishIndex()), this, SLOT(reloadLogFileFinishIndex()));
     connect(dltIndexer, SIGNAL(finishFilter()), this, SLOT(reloadLogFileFinishFilter()));
     connect(dltIndexer, SIGNAL(finishDefaultFilter()), this, SLOT(reloadLogFileFinishDefaultFilter()));
+    connect(dltIndexer, SIGNAL(runAborted()), this, SLOT(onIndexerRunFinished()));
     connect(dltIndexer, SIGNAL(timezone(int,unsigned char)), this, SLOT(controlMessage_Timezone(int,unsigned char)));
     connect(dltIndexer, SIGNAL(unregisterContext(QString,QString,QString)), this, SLOT(controlMessage_UnregisterContext(QString,QString,QString)));
     connect(dltIndexer, SIGNAL(finished()), this, SLOT(indexDone()));
+    connect(dltIndexer, SIGNAL(finished()), this, SLOT(onIndexerRunFinished()));
     connect(dltIndexer, SIGNAL(started()), this, SLOT(indexStart()));
 
-    /* Plugins/Filters enabled checkboxes */
+    /* Plugins/Filters enabled state (toolbar is the UI) */
     pluginsEnabled = QDltSettingsManager::getInstance()->value("startup/pluginsEnabled", true).toBool();
-    dltIndexer->setPluginsEnabled(pluginsEnabled);
-    ui->pluginsEnabled->setChecked(pluginsEnabled);
+    filtersEnabled = QDltSettingsManager::getInstance()->value("startup/filtersEnabled", true).toBool();
 
-    ui->filtersEnabled->setChecked(QDltSettingsManager::getInstance()->value("startup/filtersEnabled", true).toBool());
-    ui->checkBoxSortByTime->setEnabled(ui->filtersEnabled->isChecked());
-    ui->checkBoxSortByTime->setChecked(QDltSettingsManager::getInstance()->value("startup/sortByTimeEnabled", false).toBool());
-    ui->checkBoxSortByTimestamp->setEnabled(ui->filtersEnabled->isChecked());
-    ui->checkBoxSortByTimestamp->setChecked(QDltSettingsManager::getInstance()->value("startup/sortByTimestampEnabled", false).toBool());
-    ui->checkBoxFilterRange->setEnabled(ui->filtersEnabled->isChecked());
-    ui->lineEditFilterStart->setEnabled(ui->checkBoxFilterRange->isChecked() && ui->filtersEnabled->isChecked());
-    ui->lineEditFilterEnd->setEnabled(ui->checkBoxFilterRange->isChecked() && ui->filtersEnabled->isChecked());
+    dltIndexer->setPluginsEnabled(pluginsEnabled);
+    dltIndexer->setFiltersEnabled(filtersEnabled);
+
+    const bool sortByTimeEnabled = QDltSettingsManager::getInstance()->value("startup/sortByTimeEnabled", false).toBool();
+    dltIndexer->setSortByTimeEnabled(filtersEnabled && sortByTimeEnabled);
+
+    const bool sortByTimestampEnabled = QDltSettingsManager::getInstance()->value("startup/sortByTimestampEnabled", false).toBool();
+    dltIndexer->setSortByTimestampEnabled(filtersEnabled && sortByTimestampEnabled);
+
+    ui->checkBoxFilterRange->setEnabled(filtersEnabled);
+    ui->lineEditFilterStart->setEnabled(ui->checkBoxFilterRange->isChecked() && filtersEnabled);
+    ui->lineEditFilterEnd->setEnabled(ui->checkBoxFilterRange->isChecked() && filtersEnabled);
+    if(!filtersEnabled)
+    {
+        ui->checkBoxFilterRange->setStyleSheet("QCheckBox:disabled { color: gray; }");
+        ui->lineEditFilterStart->setStyleSheet("QLineEdit:disabled { color: gray; background-color: #efefef; }");
+        ui->lineEditFilterEnd->setStyleSheet("QLineEdit:disabled { color: gray; background-color: #efefef; }");
+    }
+    else
+    {
+        ui->checkBoxFilterRange->setStyleSheet("");
+        ui->lineEditFilterStart->setStyleSheet("");
+        ui->lineEditFilterEnd->setStyleSheet("");
+    }
 
     /* Process Project */
     if(QDltOptManager::getInstance()->isProjectFile())
@@ -872,6 +977,7 @@ void MainWindow::initFileHandling()
             /* Create temp file */
             QString fn = DltFileUtils::createTempFile(DltFileUtils::getTempPath(QDltOptManager::getInstance()->issilentMode()), QDltOptManager::getInstance()->issilentMode());
             outputfile.setFileName(fn);
+            setActiveLog(QStringList(fn));
             outputfileIsTemporary = true;
             outputfileIsFromCLI = false;
 
@@ -1017,6 +1123,19 @@ void MainWindow::ErrorMessage(QMessageBox::Icon level, QString title, QString me
 
 }
 
+void MainWindow::showPluginLoadConfigError(const QString& pluginName, const QString& error, bool silentMode)
+{
+    QString header = silentMode ? "Plugin " : "Plugin Error: ";
+    header.append(pluginName);
+
+    QString body = header;
+    body.append(silentMode ? " returned error: " : " returned error:\n");
+    body.append(error);
+    body.append(silentMode ? " in loadConfig!" : "\nin loadConfig!");
+
+    ErrorMessage(QMessageBox::Critical, header, body);
+}
+
 void MainWindow::commandLineExecutePlugin(QString name, QString cmd, QStringList params)
 {
     QDltPlugin *plugin = pluginManager.findPlugin(name);
@@ -1045,19 +1164,34 @@ void MainWindow::commandLineExecutePlugin(QString name, QString cmd, QStringList
         exit(-1);
     }
 
-    // Special handling for the non-verbose decoder plugin when used from
-    // the command line:
-    //
-    // The "fibex_path" command only stores the configured path inside the
-    // plugin. To actually load and parse the Fibex data before any
-    // decoding or exporting happens, we need to trigger its loadConfig()
-    // once the command has been processed. Passing an empty filename lets
-    // the plugin use the path set via the command.
+    // Reload the non-verbose decoder configuration after processing the command-line fibex_path option.
     if (plugin->isDecoder()
-            && plugin->name() == QLatin1String("Non Verbose Mode Plugin")
             && cmd.compare(QLatin1String("fibex_path"), Qt::CaseInsensitive) == 0)
     {
-        plugin->loadConfig(QString());
+        const QString configPath = params.isEmpty() ? QString() : params.at(0);
+        // Non Verbose plugin stores the path without parsing it in command(), other decoder plugins already loaded it above.
+        if (plugin->name() == QLatin1String("Non Verbose Mode Plugin")
+                && !plugin->loadConfig(QString()))
+        {
+            QString msg("Error: ");
+            msg.append(name);
+            msg.append(plugin->error());
+            ErrorMessage(QMessageBox::Warning,name, msg);
+            exit(-1);
+        }
+
+        if (configPath.isEmpty())
+            return;
+
+        for(int num = 0; num < project.plugin->topLevelItemCount (); num++)
+        {
+            PluginItem *pluginitem = (PluginItem*)project.plugin->topLevelItem(num);
+            if(pluginitem->getPlugin() == plugin)
+            {
+                pluginitem->setFilename(configPath);
+                break;
+            }
+        }
     }
 }
 
@@ -1147,8 +1281,8 @@ void MainWindow::closeEvent(QCloseEvent *event)
     {
         QMainWindow::closeEvent(event);
     }
-    if(searchDlg){
-            searchDlg->saveSearchHistory(searchHistory);
+    if(m_searchDlg){
+            m_searchDlg->saveSearchHistory(searchHistory);
     }
     if(searchInput){
                 searchInput->saveComboBoxSearchHistory();
@@ -1190,6 +1324,7 @@ void MainWindow::onNewTriggered(QString fileName)
 
     // create new file; truncate if already exist
     outputfile.setFileName(fileName);
+    setActiveLog(QStringList(fileName));
     outputfileIsTemporary = false;
     outputfileIsFromCLI = false;
     setCurrentFile(fileName);
@@ -1249,27 +1384,11 @@ void MainWindow::on_action_menuFile_Open_triggered()
     }
     else if(dltFileNames.isEmpty()&&!pcapFileNames.isEmpty()&&mf4FileNames.isEmpty())
     {
-        on_action_menuFile_Clear_triggered();
-        QDltImporter *importerThread = new QDltImporter(&outputfile,pcapFileNames);
-        importerThread->setPcapPorts(settings->importerPcapPorts);
-        connect(importerThread, &QDltImporter::progress,    this, &MainWindow::progress);
-        connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-        connect(importerThread, &QDltImporter::finished,    importerThread, &QObject::deleteLater);
-        statusProgressBar->show();
-        importerThread->setPriority(QThread::LowPriority);
-        importerThread->start();
+        startImport(pcapFileNames, true);
     }
     else if(dltFileNames.isEmpty()&&pcapFileNames.isEmpty()&&!mf4FileNames.isEmpty())
     {
-        on_action_menuFile_Clear_triggered();
-        QDltImporter *importerThread = new QDltImporter(&outputfile,mf4FileNames);
-        importerThread->setPcapPorts(settings->importerPcapPorts);
-        connect(importerThread, &QDltImporter::progress,    this, &MainWindow::progress);
-        connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-        connect(importerThread, &QDltImporter::finished,    importerThread, &QObject::deleteLater);
-        statusProgressBar->show();
-        importerThread->setPriority(QThread::LowPriority);
-        importerThread->start();
+        startImport(mf4FileNames, true);
     }
     else
     {
@@ -1288,9 +1407,9 @@ void MainWindow::onOpenTriggered(QStringList filenames)
     outputfileIsFromCLI = false;
     outputfileIsTemporary = false;
 
-    searchDlg->setMatch(false);
-    searchDlg->focusRow(-1);
-    searchDlg->setStartLine(-1);
+    m_searchDlg->setMatch(false);
+    m_searchDlg->focusRow(-1);
+    m_searchDlg->setStartLine(-1);
 }
 
 
@@ -1332,6 +1451,7 @@ bool MainWindow::openDltFile(QStringList fileNames)
         qDebug() << "Open filename error in " << __FILE__ << __LINE__;
         return false;
     }
+    setActiveLog(fileNames);
     /* Color of the scrollbar when dark mode is enabled */
     if (QDltSettingsManager::UI_Colour::UI_Dark == QDltSettingsManager::getInstance()->uiColour)
     {
@@ -1347,7 +1467,7 @@ bool MainWindow::openDltFile(QStringList fileNames)
     }
 
     // clear the cache stored for the history
-    searchDlg->clearCacheHistory();
+    m_searchDlg->clearCacheHistory();
     onAddActionToHistory();
     if(outputfile.isOpen())
     {
@@ -1370,7 +1490,12 @@ bool MainWindow::openDltFile(QStringList fileNames)
         dlt_file_init(&importfile,0);
 
         /* open DLT stream file */
-        dlt_file_open(&importfile,fileNames.last().toLatin1(),0);
+        // fix can not open dlt file in chinese environment
+        if (QString::fromLatin1(fileNames.last().toLatin1()) == fileNames.last()) {
+            dlt_file_open(&importfile,fileNames.last().toLatin1(),0);
+        } else {
+            dlt_file_open(&importfile,fileNames.last().toLocal8Bit(),0);
+        }
         if(!tempfile.open())
         {
             qDebug() << "Failed opening WriteOnly" << outputfile.fileName();
@@ -1389,17 +1514,14 @@ bool MainWindow::openDltFile(QStringList fileNames)
     /* open existing file and append new data */
     outputfile.setFileName(fileNames.last());
     setCurrentFile(fileNames.last());
-    if( true == outputfile.open(QIODevice::WriteOnly|QIODevice::Append) )
+    // CLI mode stays read-only to avoid interfering with the indexer's Windows size query.
+    if( !QDltOptManager::getInstance()->isCommandlineMode()
+            && true == outputfile.open(QIODevice::WriteOnly|QIODevice::Append) )
     {
         openFileNames = fileNames;
         isDltFileReadOnly = false;
         //qDebug() << "Opening file(s) wo" << outputfile.fileName() << __FILE__ << __LINE__;
-        if(QDltOptManager::getInstance()->isCommandlineMode())
-            // if dlt viewer started as converter or with plugin option load file non multithreaded
-            reloadLogFile(false,false);
-        else
-            // normally load log file mutithreaded
-            reloadLogFile();
+        reloadLogFile();
         outputfile.close(); // open later again when writing
         ret = true;
     }
@@ -1423,13 +1545,13 @@ bool MainWindow::openDltFile(QStringList fileNames)
         else
         {
             if (QDltOptManager::getInstance()->issilentMode())
-              {
+            {
                 qDebug() << "Accessing logfile error" << fileNames.last() << outputfile.errorString();
-              }
+            }
             else
-              {
+            {
                 QMessageBox::critical(0, QString("DLT Viewer"), QString("Cannot open log file \"%1\"\n%2").arg(fileNames.last()).arg(outputfile.errorString()));
-              }
+            }
             ret = false;
         }
     }
@@ -1456,9 +1578,15 @@ void MainWindow::appendDltFile(const QString &fileName)
     progress.setModal(true);
     int num = 0;
 
+    int ret = 0;
     /* open DLT log file with same filename as output file */
-    if (dlt_file_open(&importfile,fileName.toLatin1() ,0)<0)
-    {
+    // fix can not open dlt file in chinese environment
+    if (QString::fromLatin1(fileName.toLatin1()) == fileName) {
+        ret = dlt_file_open(&importfile,fileName.toLatin1(),0);
+    } else {
+        ret = dlt_file_open(&importfile,fileName.toLocal8Bit(),0);
+    }
+    if (ret < 0) {
         return;
     }
 
@@ -1535,7 +1663,12 @@ void MainWindow::on_action_menuFile_Import_DLT_Stream_triggered()
     dlt_file_init(&importfile,0);
 
     /* open DLT stream file */
-    dlt_file_open(&importfile,fileName.toLatin1(),0);
+    // fix can not open dlt file in chinese environment
+    if (QString::fromLatin1(fileName.toLatin1()) == fileName) {
+        dlt_file_open(&importfile,fileName.toLatin1(),0);
+    } else {
+        dlt_file_open(&importfile,fileName.toLocal8Bit(),0);
+    }
 
     /* parse and build index of complete log file and show progress */
     if(!outputfile.isOpen() && !outputfile.open(QIODevice::WriteOnly|QIODevice::Append))
@@ -1581,7 +1714,12 @@ void MainWindow::on_action_menuFile_Import_DLT_Stream_with_Serial_Header_trigger
     dlt_file_init(&importfile,0);
 
     /* open DLT stream file */
-    dlt_file_open(&importfile,fileName.toLatin1(),0);
+    // fix can not open dlt file in chinese environment
+    if (QString::fromLatin1(fileName.toLatin1()) == fileName) {
+        dlt_file_open(&importfile,fileName.toLatin1(),0);
+    } else {
+        dlt_file_open(&importfile,fileName.toLocal8Bit(),0);
+    }
 
     /* parse and build index of complete log file and show progress */
     if(!outputfile.isOpen() && !outputfile.open(QIODevice::WriteOnly|QIODevice::Append))
@@ -1631,14 +1769,7 @@ void MainWindow::on_actionAppend_triggered()
     }
     if(!importFilenames.isEmpty())
     {
-        QDltImporter *importerThread = new QDltImporter(&outputfile,importFilenames);
-        importerThread->setPcapPorts(settings->importerPcapPorts);
-        connect(importerThread, &QDltImporter::progress,    this, &MainWindow::progress);
-        connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-        connect(importerThread, &QDltImporter::finished,    importerThread, &QObject::deleteLater);
-        statusProgressBar->show();
-        importerThread->setPriority(QThread::LowPriority);
-        importerThread->start();
+        startImport(importFilenames, false);
     }
 }
 
@@ -1664,6 +1795,21 @@ bool MainWindow::isLiveLoggingActive() const
 bool MainWindow::isExportInProgress() const
 {
     return activeExporterThread && activeExporterThread->isRunning();
+}
+
+bool MainWindow::isBackgroundOperationInProgress() const
+{
+    // Check if export is running
+    if (isExportInProgress()) {
+        return true;
+    }
+    
+    // Check if DLT indexing is running
+    if (dltIndexer && dltIndexer->isRunning()) {
+        return true;
+    }
+    
+    return false;
 }
 
 bool MainWindow::startExportThread(QDltExporter *exporterThread, QModelIndexList *ownedSelection)
@@ -1717,7 +1863,7 @@ bool MainWindow::manualMarkerUnionEnabled() const
 
 void MainWindow::updateManualMarkerUnionInFilter()
 {
-    if(!settings || !tableModel)
+    if(!settings || !m_tableModel)
         return;
 
     if(manualMarkerUnionEnabled())
@@ -1726,17 +1872,17 @@ void MainWindow::updateManualMarkerUnionInFilter()
         qfile.setManualMarkerIndices(QList<unsigned long int>());
 
     if(qfile.isFilter())
-        tableModel->modelChanged();
+        m_tableModel->modelChanged();
 }
 
 void MainWindow::clearManualMarkerUnionInFilter()
 {
-    if(!tableModel)
+    if(!m_tableModel)
         return;
 
     qfile.setManualMarkerIndices(QList<unsigned long int>());
     if(qfile.isFilter())
-        tableModel->modelChanged();
+        m_tableModel->modelChanged();
 }
 
 void MainWindow::mark_unmark_lines()
@@ -1744,7 +1890,7 @@ void MainWindow::mark_unmark_lines()
     if(!ui || !ui->tableView || !ui->tableView->model() || !ui->tableView->selectionModel())
         return;
 
-    TableModel *model = qobject_cast<TableModel *>(ui->tableView->model());
+    CTableModel *model = qobject_cast<CTableModel *>(ui->tableView->model());
     if(!model)
         return;
 
@@ -1760,7 +1906,8 @@ void MainWindow::mark_unmark_lines()
     for(const QModelIndex &index : selectedRows)
     {
         const int row = index.row();
-        const int msgIndex = qfile.getMsgFilterPos(row);
+        const MessageId messageId = m_messageStore.messageIdForFilteredRow(row);
+        const int msgIndex = (messageId == kInvalidMessageId) ? -1 : m_messageStore.globalIndexForMessageId(messageId);
         if(msgIndex < 0)
             continue;
 
@@ -1792,7 +1939,7 @@ void MainWindow::unmark_all_lines()
     if(!ui || !ui->tableView || !ui->tableView->model())
         return;
 
-    TableModel *model = qobject_cast<TableModel *>(ui->tableView->model());
+    CTableModel *model = qobject_cast<CTableModel *>(ui->tableView->model());
     if(!model)
         return;
 
@@ -1851,7 +1998,7 @@ void MainWindow::rebuildMarkedRowCache()
         for(const auto &idx : selectedMarkerRows)
             marked.insert(static_cast<qint64>(idx));
 
-        const QVector<qint64> &viewIndices = qfile.getIndexFilterRef();
+        const QVector<qint64> viewIndices = qfile.getIndexFilter();
         const int limit = qMin(rowCount, viewIndices.size());
 
         markedRowsInView.reserve(marked.size());
@@ -1911,7 +2058,7 @@ void MainWindow::exportSelection_searchTable(QDltExporter::DltExportFormat forma
     if (!m_searchtableModel || !ui->tableView || !ui->tableView->selectionModel()) {
         return;
     }
-    if (!tableModel) {
+    if (!m_tableModel) {
         return;
     }
 
@@ -1972,7 +2119,7 @@ void MainWindow::exportSelection_searchTable(QDltExporter::DltExportFormat forma
             continue;
         }
 
-        QModelIndex newIndex = tableModel->index(row, 0, QModelIndex());
+        QModelIndex newIndex = m_tableModel->index(row, 0, QModelIndex());
         if (!newIndex.isValid()) {
             continue;
         }
@@ -2128,16 +2275,63 @@ void MainWindow::on_actionExport_triggered()
     startExportThread(exporterThread, selectionForThread);
 }
 
+//call for spliting the DLT File
+void MainWindow::on_actionSplitDLTFile_triggered(){
+
+    if (isLiveLoggingActive()) {
+        QMessageBox::warning(this, QString("DLT Viewer"),
+                             QString("Cannot Split During Live Logging"));
+        return;
+    }
+
+    if (outputfile.fileName().isEmpty() || outputfile.size() <= 0) {
+        QMessageBox::warning(this, QString("DLT Viewer"),
+                             QString("No DLT file opened"));
+        return;
+    }
+
+    // Content always comes from outputfile (the last opened file or the imported log); name the chunks accordingly
+    QStringList splitNames = outputFilePath;
+    if (importSourceNames.isEmpty() && !outputFilePath.isEmpty()) {
+        if (outputFilePath.size() > 1) {
+            const auto answer = QMessageBox::question(this, QString("DLT Viewer"),
+                QString("Several files are open. Only the last one can be split:\n%1\n\nContinue?")
+                    .arg(QDir::toNativeSeparators(outputFilePath.last())),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+            if (answer != QMessageBox::Yes)
+                return;
+        }
+        splitNames = QStringList(outputFilePath.last());
+    }
+
+    if (!outputfile.open(QIODevice::ReadOnly)) {
+        QMessageBox::warning(this, QString("DLT Viewer"),
+                             QString("No DLT file opened"));
+        return;
+    }
+    FileSpliting *splitFile = new FileSpliting(this);
+    splitFile->setFile(&outputfile);
+    splitFile->splitDLTFile_triggered(splitNames);
+
+    // Ensure split flow never leaves the output file in ReadOnly mode.
+    if (outputfile.isOpen()) {
+        outputfile.close();
+    }
+
+}
+
 void MainWindow::on_action_menuFile_SaveAs_triggered()
 {
 
     QFileDialog dialog(this);
     QStringList filters;
-    filters << "DLT Files (*.dlt)" <<"All files (*.*)";
+    filters << "DLT Files (*.dlt)" << "MF4 Files (*.mf4)" << "All files (*.*)";
     dialog.setAcceptMode(QFileDialog::AcceptSave);
-    dialog.setDefaultSuffix("dlt");
     dialog.setDirectory(workingDirectory.getDltDirectory());
     dialog.setNameFilters(filters);
+    // preselect the MF4 type when the log was imported from MF4 files
+    if(!importSourceNames.isEmpty() && importSourceNames.last().endsWith(".mf4", Qt::CaseInsensitive))
+        dialog.selectNameFilter(filters.at(1));
     dialog.setWindowTitle("Save DLT Log file");
     dialog.exec();
     if(dialog.result() != QFileDialog::Accepted ||
@@ -2152,6 +2346,10 @@ void MainWindow::on_action_menuFile_SaveAs_triggered()
     {
         return;
     }
+
+    // add the extension of the selected file type if the user typed none
+    if(QFileInfo(fileName).suffix().isEmpty() && !dialog.selectedNameFilter().startsWith("All"))
+        fileName += dialog.selectedNameFilter().startsWith("MF4") ? ".mf4" : ".dlt";
 
     onSaveAsTriggered(fileName);
 }
@@ -2205,6 +2403,7 @@ void MainWindow::onSaveAsTriggered(QString fileName)
     }
 
     outputfile.setFileName(fileName);
+    setActiveLog(QStringList(fileName));
     outputfileIsTemporary = false;
     outputfileIsFromCLI = false;
     setCurrentFile(fileName);
@@ -2223,9 +2422,17 @@ void MainWindow::onSaveAsTriggered(QString fileName)
 }
 
 /* this one is called when clicking at the broom sign */
-void MainWindow::on_action_menuFile_Clear_triggered()
+bool MainWindow::on_action_menuFile_Clear_triggered()
 {
     //qDebug() << "MainWindow::on_action_menuFile_Clear_triggered()" << outputfile.fileName() << __FILE__ <<  __LINE__;
+    if(isImportRunning())
+    {
+        // the importer thread writes to outputfile; switching it now would corrupt the log
+        QMessageBox::warning(this, QString("DLT Viewer"),
+                             QString("An import is still running. Please wait until it has finished."));
+        return false;
+    }
+
     dltIndexer->stop(); // in case an indexer thread is running right now we need to stop it
 
     QString fn = DltFileUtils::createTempFile(DltFileUtils::getTempPath(QDltOptManager::getInstance()->issilentMode()), QDltOptManager::getInstance()->issilentMode());
@@ -2234,7 +2441,7 @@ void MainWindow::on_action_menuFile_Clear_triggered()
         /* Something went horribly wrong with file name creation
          * There's nothing we can do at this point */
         qDebug() << "Error creating new tmp file !" << __LINE__ << __FILE__;
-        return;
+        return false;
     }
 
     // reset / clear file indexes
@@ -2246,7 +2453,7 @@ void MainWindow::on_action_menuFile_Clear_triggered()
         searchHistoryActs[i]->setVisible(false);
     }
     // clear the cache stored for the history
-    searchDlg->clearCacheHistory();
+    m_searchDlg->clearCacheHistory();
 
     QString oldfn = outputfile.fileName();
 
@@ -2263,12 +2470,16 @@ void MainWindow::on_action_menuFile_Clear_triggered()
     }
 
     outputfile.setFileName(fn);
+    setActiveLog(QStringList(fn));
     totalBytesRcvd = 0; // reset receive counter too
     totalSyncFoundRcvd = 0; // reset sync counter too
     totalByteErrorsRcvd = 0; // reset receive byte error too
     target_version_string.clear();
     autoloadPluginsVersionEcus.clear();
     autoloadPluginsVersionStrings.clear();
+
+    /* Clear decode cache when file is cleared/replaced */
+    m_decodeCacheService.clearForFile(&qfile);
 
     if(true == outputfile.open(QIODevice::WriteOnly|QIODevice::Truncate))
     {
@@ -2284,6 +2495,7 @@ void MainWindow::on_action_menuFile_Clear_triggered()
                               QString("Cannot open log file \"%1\"\n%2")
                               .arg(fn)
                               .arg(outputfile.errorString()));
+        return false;
     }
 
     if(( true == outputfileIsTemporary ) && !settings->tempSaveOnClear && (false == outputfileIsFromCLI))
@@ -2300,7 +2512,7 @@ void MainWindow::on_action_menuFile_Clear_triggered()
     }
     outputfileIsTemporary = true;
     outputfileIsFromCLI = false;
-    return;
+    return true;
 }
 
 void MainWindow::populateEcusTree(EcuTree&& ecuTree)
@@ -2411,7 +2623,7 @@ void MainWindow::reloadLogFileVersionString(QString ecuId, QString version)
       target_version_string = version;
       statusFileVersion->setText(fm.elidedText(versionString.simplified(), Qt::ElideRight, statusFileVersion->width()));
       statusFileVersion->setToolTip(versionString);
-      if( (settings->pluginsAutoloadPath != 0 ) && ( pluginsEnabled == true ))
+            if( (settings->pluginsAutoloadPath != 0 ) && ( pluginsEnabled == true ) && !m_suppressPluginAutoload)
        {
           qDebug() << "Trigger plugin autoload for ECU" << ecuId << "with version" << version;
           pluginsAutoload(version);
@@ -2421,11 +2633,17 @@ void MainWindow::reloadLogFileVersionString(QString ecuId, QString version)
 
 void MainWindow::reloadLogFileFinishIndex()
 {
+    /* Repoint m_messageStore adapter to current file after index reload */
+    m_messageStore.setFile(&qfile);
+
+    // modeIndex never emits finishFilter(), so clear here before the table becomes visible to avoid stale entries.
+    m_decodeCacheService.clearForFile(&qfile);
+
     // show already unfiltered messages
-    tableModel->setForceEmpty(false);
-    tableModel->modelChanged();
+    m_tableModel->setForceEmpty(false);
+    m_tableModel->modelChanged();
     this->update(); // force update
-    restoreSelection();
+    restoreSelection(false);
 
     if(( dltIndexer->getMode() == DltFileIndexer::modeIndex))
     {
@@ -2443,6 +2661,8 @@ void MainWindow::reloadLogFileFinishIndex()
     if (settings->autoScroll) {
         ui->tableView->scrollToBottom();
     }
+
+    onIndexerRunFinished();
 }
 
 void MainWindow::reloadLogFileFinishFilter()
@@ -2464,19 +2684,30 @@ void MainWindow::reloadLogFileFinishFilter()
     }
 
     // enable filter if requested
-    qfile.enableFilter(QDltSettingsManager::getInstance()->value("startup/filtersEnabled", true).toBool());
-    qfile.enableSortByTime(QDltSettingsManager::getInstance()->value("startup/sortByTimeEnabled", false).toBool());
-    qfile.enableSortByTimestamp(QDltSettingsManager::getInstance()->value("startup/sortByTimestampEnabled", false).toBool());
+    qfile.enableFilter(dltIndexer->getEffectiveFilteringEnabled());
+    qfile.enableSortByTime(false);
+    {
+        const bool sortByTimestampEnabled = QDltSettingsManager::getInstance()->value("startup/sortByTimestampEnabled", false).toBool();
+        qfile.enableSortByTimestamp(dltIndexer->getEffectiveFilteringEnabled() && sortByTimestampEnabled);
+    }
 
     // updateIndex, if messages are received in between
     updateIndex();
 
+    /* Invalidate decode cache for stale decoded entries after filter change */
+    m_decodeCacheService.clearForFile(&qfile);
+
     // update table
-    tableModel->setForceEmpty(false);
-    tableModel->modelChanged();
+    m_tableModel->setForceEmpty(false);
+    m_tableModel->modelChanged();
     this->update(); // force update
-    restoreSelection();
+    restoreSelection(false);
     m_searchtableModel->modelChanged();
+
+    if(settings->autoScroll)
+    {
+        ui->tableView->scrollToBottom();
+    }
 
     // process getLogInfoMessages
     if ((dltIndexer->getMode() == DltFileIndexer::modeIndexAndFilter) &&
@@ -2486,7 +2717,8 @@ void MainWindow::reloadLogFileFinishFilter()
         QDltMsg msg;
         EcuTree ecuTree;
         for (const auto msgIndex : msgIndexList) {
-            if (qfile.getMsg(msgIndex, msg)) {
+            const MessageId messageId = m_messageStore.messageIdForGlobalIndex(msgIndex);
+            if (messageId != kInvalidMessageId && m_messageStore.message(messageId, msg)) {
                 auto ctrlMsg = qdlt::msg::payload::parse(msg.getPayload(), msg.getEndianness() == QDlt::DltEndiannessBigEndian);
                 std::visit([&ecuTree, ecuId = msg.getEcuid()](auto&& payload) {
                     using T = std::decay_t<decltype(payload)>;
@@ -2506,6 +2738,27 @@ void MainWindow::reloadLogFileFinishFilter()
     // hide progress bar when finished
     statusProgressBar->reset();
     statusProgressBar->hide();
+
+    onIndexerRunFinished();
+}
+
+void MainWindow::onIndexerRunFinished()
+{
+    m_suppressPluginAutoload = false;
+
+    if(!m_liveFilterRefreshInProgress)
+    {
+        return;
+    }
+
+    m_liveFilterRefreshInProgress = false;
+    if(m_resumeDrawTimerAfterFilter)
+    {
+        const int drawInterval = (settings->RefreshRate > 0) ? 1000 / settings->RefreshRate
+                                                             : 1000 / DEFAULT_REFRESH_RATE;
+        drawTimer.start(drawInterval);
+    }
+    m_resumeDrawTimerAfterFilter = false;
 }
 
 void MainWindow::reloadLogFileFinishDefaultFilter()
@@ -2517,10 +2770,28 @@ void MainWindow::reloadLogFileFinishDefaultFilter()
 
 void MainWindow::reloadLogFile(bool update, bool multithreaded)
 {
+    if (m_searchDlg)
+        m_searchDlg->abortSearch();
+
     qint64 fileerrors = 0;
+    const bool liveFilterRefresh = update && isLiveLoggingActive();
+
+    if (!update && m_searchDlg)
+        m_searchDlg->invalidateDecodeCache();
+
+    if(liveFilterRefresh)
+    {
+        m_liveFilterRefreshInProgress = true;
+        m_resumeDrawTimerAfterFilter = drawTimer.isActive();
+        if(m_resumeDrawTimerAfterFilter)
+        {
+            drawTimer.stop();
+        }
+    }
+
     /* check if in logging only mode, then do not create index */
-    tableModel->setLoggingOnlyMode(settings->loggingOnlyMode);
-    tableModel->modelChanged();
+    m_tableModel->setLoggingOnlyMode(settings->loggingOnlyMode);
+    m_tableModel->modelChanged();
     
     if( 0 != settings->loggingOnlyMode )
     {
@@ -2533,6 +2804,7 @@ void MainWindow::reloadLogFile(bool update, bool multithreaded)
     {
         autoloadPluginsVersionEcus.clear();
         autoloadPluginsVersionStrings.clear();
+        target_version_string.clear();
         statusFileVersion->setText("Version: <n.a.>");
     }
 
@@ -2582,15 +2854,21 @@ void MainWindow::reloadLogFile(bool update, bool multithreaded)
     }
 
     // clear all tables
-    ui->tableView->selectionModel()->clear();
-    m_searchtableModel->clear_SearchResults();
+    if(!liveFilterRefresh)
+    {
+        ui->tableView->selectionModel()->clear();
+        m_searchtableModel->clear_SearchResults();
+    }
 
     QString title = "Search Results";
     ui->dockWidgetSearchIndex->setWindowTitle(title);
 
     // force empty table
-    tableModel->setForceEmpty(true);
-    tableModel->modelChanged();
+    if(!liveFilterRefresh)
+    {
+        m_tableModel->setForceEmpty(true);
+        m_tableModel->modelChanged();
+    }
 
     // Per-file UI state must not leak across opened files.
     // Clear manual markers (and dependent filter inclusion) when doing a full reload.
@@ -2598,14 +2876,17 @@ void MainWindow::reloadLogFile(bool update, bool multithreaded)
     {
         selectedMarkerRows.clear();
 
-        tableModel->setManualMarker(
+        m_tableModel->setManualMarker(
             selectedMarkerRows,
             QColor(settings->markercolorRed, settings->markercolorGreen, settings->markercolorBlue));
 
         qfile.setManualMarkerIndices(QList<unsigned long int>());
     }
 
-    qfile.setIndexFilter(QVector<qint64>());
+    if(!liveFilterRefresh)
+    {
+        qfile.setIndexFilter(QVector<qint64>());
+    }
 
     // stop last indexing process, if any
     dltIndexer->stop();
@@ -2624,7 +2905,12 @@ void MainWindow::reloadLogFile(bool update, bool multithreaded)
         }
     }
     //qfile.enableFilter(QDltSettingsManager::getInstance()->value("startup/filtersEnabled", true).toBool());
-    qfile.enableFilter(false);
+    // A live refresh keeps the old filter active until finishFilter() swaps in the new one, but with
+    // filters disabled the indexer runs modeNone and never emits finishFilter(), so drop it here.
+    if(!liveFilterRefresh || dltIndexer->getMode() == DltFileIndexer::modeNone)
+    {
+        qfile.enableFilter(false);
+    }
 
     // lock table view
     //ui->tableView->lock();
@@ -2634,25 +2920,22 @@ void MainWindow::reloadLogFile(bool update, bool multithreaded)
     statusProgressBar->show();
 
     // set name of opened log file in status bar
-    QFontMetrics fm = QFontMetrics(statusFilename->font());
-    QString name = outputfile.fileName();
-
-    if ( true == isDltFileReadOnly )
-    {
-	name += " (ReadOnly)";
-    }
-
     statusFilename->setMinimumWidth(1); // this is the rollback of the workaround for first call
                                         // with value "1" the window can be reduced in width
-    statusFilename->setText(fm.elidedText(name, Qt::ElideLeft, statusFilename->width()));
-    statusFilename->setToolTip(name);
+    updateStatusFilename();
 
-    // enable plugins
+    // enable plugins/filters
     pluginsEnabled = QDltSettingsManager::getInstance()->value("startup/pluginsEnabled", true).toBool();
+    filtersEnabled = QDltSettingsManager::getInstance()->value("startup/filtersEnabled", true).toBool();
     dltIndexer->setPluginsEnabled(pluginsEnabled);
-    dltIndexer->setFiltersEnabled(QDltSettingsManager::getInstance()->value("startup/filtersEnabled", true).toBool());
-    dltIndexer->setSortByTimeEnabled(QDltSettingsManager::getInstance()->value("startup/sortByTimeEnabled", false).toBool());
-    dltIndexer->setSortByTimestampEnabled(QDltSettingsManager::getInstance()->value("startup/sortByTimestampEnabled", false).toBool());
+    dltIndexer->setFiltersEnabled(filtersEnabled);
+
+    {
+        const bool sortByTimeEnabled = QDltSettingsManager::getInstance()->value("startup/sortByTimeEnabled", false).toBool();
+        const bool sortByTimestampEnabled = QDltSettingsManager::getInstance()->value("startup/sortByTimestampEnabled", false).toBool();
+        dltIndexer->setSortByTimeEnabled(filtersEnabled && sortByTimeEnabled);
+        dltIndexer->setSortByTimestampEnabled(filtersEnabled && sortByTimestampEnabled);
+    }
     dltIndexer->setMultithreaded(multithreaded);
     dltIndexer->setFilterCacheEnabled(settings->filterCache);
 
@@ -2699,12 +2982,18 @@ void MainWindow::reloadLogFileDefaultFilter()
     statusProgressBar->reset();
     statusProgressBar->show();
 
-    // enable plugins
+    // enable plugins/filters
     pluginsEnabled = QDltSettingsManager::getInstance()->value("startup/pluginsEnabled", true).toBool();
+    filtersEnabled = QDltSettingsManager::getInstance()->value("startup/filtersEnabled", true).toBool();
     dltIndexer->setPluginsEnabled(pluginsEnabled);
-    dltIndexer->setFiltersEnabled(QDltSettingsManager::getInstance()->value("startup/filtersEnabled", true).toBool());
-    dltIndexer->setSortByTimeEnabled(QDltSettingsManager::getInstance()->value("startup/sortByTimeEnabled", false).toBool());
-    dltIndexer->setSortByTimestampEnabled(QDltSettingsManager::getInstance()->value("startup/sortByTimestampEnabled", false).toBool());
+    dltIndexer->setFiltersEnabled(filtersEnabled);
+
+    {
+        const bool sortByTimeEnabled = QDltSettingsManager::getInstance()->value("startup/sortByTimeEnabled", false).toBool();
+        const bool sortByTimestampEnabled = QDltSettingsManager::getInstance()->value("startup/sortByTimestampEnabled", false).toBool();
+        dltIndexer->setSortByTimeEnabled(filtersEnabled && sortByTimeEnabled);
+        dltIndexer->setSortByTimestampEnabled(filtersEnabled && sortByTimestampEnabled);
+    }
 
     // start indexing
     dltIndexer->setPriority(QThread::NormalPriority);
@@ -2716,8 +3005,11 @@ void MainWindow::applySettings()
     QFont font;// = ui->tableView->font();
     font.fromString(settings->fontName);
     ui->tableView->setFont(font);
+    // Lower Qt minimumSectionSize to let small row heights from the settings take effect.
+    ui->tableView->verticalHeader()->setMinimumSectionSize(1);
     ui->tableView->verticalHeader()->setDefaultSectionSize(settings->sectionSize);
     m_searchresultsTable->setFont(font);
+    m_searchresultsTable->verticalHeader()->setMinimumSectionSize(1);
     m_searchresultsTable->verticalHeader()->setDefaultSectionSize(settings->sectionSize);
 
     for  (int col=0;col <= ui->tableView->model()->columnCount();col++)
@@ -2806,8 +3098,8 @@ void MainWindow::on_action_menuFile_Settings_triggered()
 
         if(loggingOnlyMode!=settings->loggingOnlyMode)
         {
-            tableModel->setLoggingOnlyMode(settings->loggingOnlyMode);
-            tableModel->modelChanged();
+            m_tableModel->setLoggingOnlyMode(settings->loggingOnlyMode);
+            m_tableModel->modelChanged();
             /* to remove ?? - in case logging only is disbaled the file is reloaded anyway
             if(false == settings->loggingOnlyMode)
             {
@@ -2823,7 +3115,7 @@ void MainWindow::on_action_menuFile_Settings_triggered()
         updateManualMarkerUnionInFilter();
 
         // update table, perhaps settings changed table, e.g. number of columns
-        tableModel->modelChanged();
+        m_tableModel->modelChanged();
     }
 }
 
@@ -2879,10 +3171,12 @@ void MainWindow::on_action_menuProject_Open_triggered()
 
 bool MainWindow::anyFiltersEnabled()
 {
-    if(!QDltSettingsManager::getInstance()->value("startup/filtersEnabled", true).toBool())
+    if(!(QDltSettingsManager::getInstance()->value("startup/filtersEnabled", true).toBool()))
+    {
         return false;
-
-    for(int num = 0; num < project.filter->topLevelItemCount(); num++)
+    }
+    bool foundEnabledFilter = false;
+    for(int num = 0; num < project.filter->topLevelItemCount (); num++)
     {
         QTreeWidgetItem *topItem = project.filter->topLevelItem(num);
         if(topItem->type() == filtergroup_type)
@@ -2890,15 +3184,22 @@ bool MainWindow::anyFiltersEnabled()
             for(int c = 0; c < topItem->childCount(); c++)
             {
                 if(topItem->child(c)->checkState(0) == Qt::Checked)
-                    return true;
+                {
+                    foundEnabledFilter = true;
+                    break;
+                }
             }
         }
         else if(topItem->checkState(0) == Qt::Checked)
         {
-            return true;
+            foundEnabledFilter = true;
+        }
+        if(foundEnabledFilter)
+        {
+            break;
         }
     }
-    return false;
+    return foundEnabledFilter;
 }
 
 bool MainWindow::openDlfFile(QString fileName,bool replace)
@@ -2907,8 +3208,7 @@ bool MainWindow::openDlfFile(QString fileName,bool replace)
     {
         workingDirectory.setDlfDirectory(QFileInfo(fileName).absolutePath());
         setCurrentFilters(fileName);
-        applyConfigEnabled(true);
-        on_filterWidget_itemSelectionChanged();
+        filterCountChanged();
         ui->tabWidget->setCurrentWidget(ui->tabPFilter);
         return true;
     }
@@ -3397,6 +3697,17 @@ void MainWindow::on_action_menuDLT_Edit_All_Log_Levels_triggered()
 
         QList<QTreeWidgetItem *> list = project.ecu->selectedItems();
 
+        if(list.isEmpty())
+        {
+            return;
+        }
+
+        if(dlg.update() && drawTimer.isActive())
+        {
+            drawUpdatedView();
+            drawTimer.stop();
+        }
+
         // Capture selected values for next time dialog opens
         logLevel = dlg.loglevel() + 1;
         traceStatus = dlg.tracestatus() + 1;
@@ -3410,6 +3721,11 @@ void MainWindow::on_action_menuDLT_Edit_All_Log_Levels_triggered()
             ApplicationItem *applicationItem;
             for(int i=0; i<list.count(); i++){
                 applicationItem = (ApplicationItem*) list.at(i);
+                if(dlg.update())
+                {
+                    applicationItem->liveLogLevel = dlg.loglevel();
+                    static_cast<EcuItem *>(applicationItem->parent())->liveLogLevelRequested = true;
+                }
                 ContextItem *contextItem;
                 for(int j=0; j<applicationItem->childCount();j++){
                     contextItem = (ContextItem*)applicationItem->child(j);
@@ -3424,9 +3740,18 @@ void MainWindow::on_action_menuDLT_Edit_All_Log_Levels_triggered()
             EcuItem *ecuItem;
             for(int i=0; i<list.count(); i++){
                 ecuItem = (EcuItem*) list.at(i);
+                if(dlg.update())
+                {
+                    ecuItem->liveLogLevel = dlg.loglevel();
+                    ecuItem->liveLogLevelRequested = true;
+                }
                 ApplicationItem *applicationItem;
                 for(int j=0; j<ecuItem->childCount(); j++){
                     applicationItem = (ApplicationItem*) ecuItem->child(j);
+                    if(dlg.update())
+                    {
+                        applicationItem->liveLogLevel = QDltMsg::DltLogUnknown;
+                    }
                     ContextItem *contextItem;
                     for(int k=0; k<applicationItem->childCount();k++){
                         contextItem = (ContextItem*)applicationItem->child(k);
@@ -3459,6 +3784,8 @@ void MainWindow::on_action_menuDLT_Edit_All_Log_Levels_triggered()
                     {
                         ApplicationItem* appitem = (ApplicationItem*) conitem->parent();
                         EcuItem* ecuitem = (EcuItem*) appitem->parent();
+                        conitem->liveLogLevel = dlg.loglevel();
+                        ecuitem->liveLogLevelRequested = true;
 
                         if(ecuitem->connected)
                         {
@@ -3703,32 +4030,7 @@ void MainWindow::on_configWidget_customContextMenuRequested(QPoint pos)
 void MainWindow::on_tabExplore_fileOpenRequested(const QString &path)
 {
     qDebug() << "on_tabExplore_fileOpenRequested" << path;
-    if (path.endsWith(".dlt", Qt::CaseInsensitive)) {
-        onOpenTriggered(QStringList() << path);
-    } else if (path.endsWith(".pcap", Qt::CaseInsensitive)) {
-        on_action_menuFile_Clear_triggered();
-        QDltImporter* importerThread = new QDltImporter(&outputfile, path);
-        importerThread->setPcapPorts(settings->importerPcapPorts);
-        connect(importerThread, &QDltImporter::progress, this, &MainWindow::progress);
-        connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-        connect(importerThread, &QDltImporter::finished, importerThread, &QObject::deleteLater);
-        statusProgressBar->show();
-        importerThread->setPriority(QThread::LowPriority);
-        importerThread->start();
-    } else if (path.endsWith(".mf4", Qt::CaseInsensitive)) {
-        on_action_menuFile_Clear_triggered();
-        QDltImporter* importerThread = new QDltImporter(&outputfile, path);
-        importerThread->setPcapPorts(settings->importerPcapPorts);
-        connect(importerThread, &QDltImporter::progress, this, &MainWindow::progress);
-        connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-        connect(importerThread, &QDltImporter::finished, importerThread, &QObject::deleteLater);
-        statusProgressBar->show();
-        importerThread->setPriority(QThread::LowPriority);
-        importerThread->start();
-    } else if (path.endsWith(".dlf", Qt::CaseInsensitive)) {
-        openDlfFile(path, true);
-        reloadLogFile();
-    }
+    openSupportedFile(path);
 }
 
 void MainWindow::on_tabExplore_fileAppendRequested(const QString& path) {
@@ -3738,14 +4040,7 @@ void MainWindow::on_tabExplore_fileAppendRequested(const QString& path) {
         appendDltFile(path);
     else if (path.endsWith(".pcap", Qt::CaseInsensitive) ||
              path.endsWith(".mf4", Qt::CaseInsensitive)) {
-        QDltImporter* importerThread = new QDltImporter(&outputfile, path);
-        importerThread->setPcapPorts(settings->importerPcapPorts);
-        connect(importerThread, &QDltImporter::progress, this, &MainWindow::progress);
-        connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-        connect(importerThread, &QDltImporter::finished, importerThread, &QObject::deleteLater);
-        statusProgressBar->show();
-        importerThread->setPriority(QThread::LowPriority);
-        importerThread->start();
+        startImport(QStringList() << path, false);
     } else if (path.endsWith(".dlf", Qt::CaseInsensitive))
         openDlfFile(path, false);
 }
@@ -3755,15 +4050,23 @@ void MainWindow::on_tabExplore_filesOpenRequest(const QStringList& dltPaths) {
     outputfileIsTemporary = true;
 }
 
-void MainWindow::on_tabExplore_filesAppendRequest(const QStringList& mf4AndPcapPaths) {
-    QDltImporter* importerThread = new QDltImporter(&outputfile, mf4AndPcapPaths);
-    importerThread->setPcapPorts(settings->importerPcapPorts);
-    connect(importerThread, &QDltImporter::progress, this, &MainWindow::progress);
-    connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-    connect(importerThread, &QDltImporter::finished, importerThread, &QObject::deleteLater);
-    statusProgressBar->show();
-    importerThread->setPriority(QThread::LowPriority);
-    importerThread->start();
+void MainWindow::on_tabExplore_filesAppendRequest(const QStringList& paths) {
+    qDebug() << "on_tabExplore_filesAppendRequest" << paths;
+
+    QStringList importFilenames;
+    for (const auto &path : paths) {
+        if (path.endsWith(".dlt", Qt::CaseInsensitive)) {
+            appendDltFile(path);
+        } else if (path.endsWith(".pcap", Qt::CaseInsensitive) || path.endsWith(".mf4", Qt::CaseInsensitive)) {
+            importFilenames.append(path);
+        } else if (path.endsWith(".dlf", Qt::CaseInsensitive)) {
+            openDlfFile(path, false);
+        }
+    }
+
+    if (!importFilenames.isEmpty()) {
+        startImport(importFilenames, false);
+    }
 }
 
 void MainWindow::on_filterWidget_customContextMenuRequested(QPoint pos)
@@ -3933,12 +4236,6 @@ void MainWindow::connectAll()
         EcuItem *ecuitem = (EcuItem*)project.ecu->topLevelItem(num);
         connectECU(ecuitem);
     }
-
-    // periodically update table view to account for the new incoming messages
-    const int drawInterval = (settings->RefreshRate > 0) ? 1000 / settings->RefreshRate
-                                                         : 1000 / DEFAULT_REFRESH_RATE;
-    drawTimer.start(drawInterval);
-    connect(&drawTimer, &QTimer::timeout, this, &MainWindow::drawUpdatedView);
 }
 
 void MainWindow::disconnectAll()
@@ -4029,7 +4326,7 @@ void MainWindow::connectECU(EcuItem* ecuitem,bool force)
     if(false == ecuitem->tryToConnect || true == force)
     {
         // Handle CRLF window when ECU connects
-        if (crlfFilterWindow) {
+        if (m_crlfFilterWindow) {
             // Show warning to user about switching to live logging
             QMessageBox::StandardButton reply = QMessageBox::question(this, 
                 "CRLF Window Open", 
@@ -4042,8 +4339,8 @@ void MainWindow::connectECU(EcuItem* ecuitem,bool force)
                 return; // User cancelled ECU connection
             }
             
-            crlfFilterWindow->closeWindow();
-            crlfFilterWindow = nullptr;
+            m_crlfFilterWindow->closeWindow();
+            m_crlfFilterWindow = nullptr;
         }
         
         // because it does not work reliably during live logging.
@@ -4523,6 +4820,7 @@ void MainWindow::read(EcuItem* ecuitem)
 {
     int udpMessageCounter = 0;
     long int bytesRcvd = 0;
+    bool receivedMessagesStored = false;
 
     if (nullptr == ecuitem)
     {
@@ -4543,8 +4841,7 @@ void MainWindow::read(EcuItem* ecuitem)
           ecuitem->ipcon.add(data);
           break;
       case EcuItem::INTERFACETYPE_UDP:
-          // Allow high-volume ECU bursts to be drained in one readyRead() cycle.
-          // The previous limit of 100 datagrams could leave a growing backlog during production ECU ingestion.
+          // Drain high-volume ECU bursts in one readyRead() cycle to avoid backlog growth.
           while(ecuitem->udpsocket.hasPendingDatagrams() && udpMessageCounter<10000)
           {
             data.resize(ecuitem->udpsocket.pendingDatagramSize());
@@ -4560,25 +4857,27 @@ void MainWindow::read(EcuItem* ecuitem)
                 {
                     // DLT message found, write it with storage header
                     QByteArray empty;
-                    if(settings->loggingOnlyFilteredMessages)
+                    if(settings->loggingOnlyFilteredMessages || ecuitem->liveLogLevelRequested)
                     {
-                        // write only messages which match filter
-                        bool silentMode = !QDltOptManager::getInstance()->issilentMode();
-                        QDltMsg qmsg;
-                        qmsg.setMsg(QByteArray(dataPtr,sizeMsg),false,settings->supportDLTv2Decoding);
-                        if ( true == pluginsEnabled ) // we check the general plugin enabled/disabled switch
+                        QDltMsg message;
+                        if(message.setMsg(QByteArray(dataPtr,sizeMsg),false,settings->supportDLTv2Decoding))
                         {
-                           pluginManager.decodeMsg(qmsg,silentMode);
+                            if(writeLiveMessage(ecuitem, message))
+                            {
+                                receivedMessagesStored = true;
+                            }
                         }
-                        if(qfile.checkFilter(qmsg))
+                        else
                         {
-                            writeDLTMessageToFile(empty,{dataPtr,sizeMsg}, ecuitem);
+                            qDebug() << "Failed to parse UDP DLT message from ECU" << ecuitem->id
+                                     << "with size" << sizeMsg;
                         }
                     }
                     else
                     {
                         // write all messages
                         writeDLTMessageToFile(empty, {dataPtr,sizeMsg}, ecuitem);
+                        receivedMessagesStored = true;
                     }
                     totalBytesRcvd+=sizeMsg;
                     if(sizeMsg<=dataSize)
@@ -4597,9 +4896,13 @@ void MainWindow::read(EcuItem* ecuitem)
                 }
             }
             //ecuitem->ipcon.add(data);
-            ecuitem->connected= true;
-            ecuitem->tryToConnect = true;
-            ecuitem->update();
+            // Skip the redundant tree-widget update once already connected; state doesn't change per datagram.
+            if(!ecuitem->connected || !ecuitem->tryToConnect)
+            {
+                ecuitem->connected= true;
+                ecuitem->tryToConnect = true;
+                ecuitem->update();
+            }
             udpMessageCounter++;
 
             /* analyse received message, check if DLT control message response */
@@ -4638,40 +4941,9 @@ void MainWindow::read(EcuItem* ecuitem)
             (ecuitem->interfacetype == EcuItem::INTERFACETYPE_SERIAL_DLT && ecuitem->serialcon.parseDlt(qmsg,settings->supportDLTv2Decoding)) ||
             (ecuitem->interfacetype == EcuItem::INTERFACETYPE_SERIAL_ASCII && ecuitem->serialcon.parseAscii(qmsg)) )
         {
-            /* analyse received message, check if DLT control message response */
-            if ( (qmsg.getType()==QDltMsg::DltTypeControl) && (qmsg.getSubtype()==QDltMsg::DltControlResponse))
+            if(writeLiveMessage(ecuitem, qmsg))
             {
-                controlMessage_ReceiveControlMessage(ecuitem,qmsg);
-            }
-
-            /* write message to file */
-            const QByteArray bufferHeader = qmsg.getHeader();
-            const QByteArray bufferPayload = qmsg.getPayload();
-            if(settings->loggingOnlyFilteredMessages)
-            {
-                // write only messages which match filter
-                bool silentMode = !QDltOptManager::getInstance()->issilentMode();
-                if ( true == pluginsEnabled ) // we check the general plugin enabled/disabled switch
-                {
-                   pluginManager.decodeMsg(qmsg,silentMode);
-                }
-                if(qfile.checkFilter(qmsg))
-                {
-                    writeDLTMessageToFile(
-                                bufferHeader,
-                                {bufferPayload.data(),
-                                 static_cast<std::string_view::size_type>(bufferPayload.size())},
-                                ecuitem);
-                }
-            }
-            else
-            {
-                // write all messages
-                writeDLTMessageToFile(
-                            bufferHeader,
-                            {bufferPayload.data(),
-                             static_cast<std::string_view::size_type>(bufferPayload.size())},
-                            ecuitem);
+                receivedMessagesStored = true;
             }
 
         } //end while
@@ -4700,13 +4972,46 @@ void MainWindow::read(EcuItem* ecuitem)
 
      //if(outputfile.isOpen()) //&& ( settings->loggingOnlyMode == 0 )  )
      //   {
-            if(false == dltIndexer->isRunning())
+            if(receivedMessagesStored && false == dltIndexer->isRunning())
             {
                 updateIndex();
             }
      //   }
 }
 
+
+bool MainWindow::writeLiveMessage(EcuItem *ecuitem, QDltMsg &message)
+{
+    if(message.getType() == QDltMsg::DltTypeControl &&
+       message.getSubtype() == QDltMsg::DltControlResponse)
+    {
+        controlMessage_ReceiveControlMessage(ecuitem, message);
+    }
+
+    if(!message.matchesLogLevel(ecuitem->liveLogLevelForContext(message.getApid(), message.getCtid())))
+    {
+        return false;
+    }
+
+    const QByteArray header = message.getHeader();
+    const QByteArray payload = message.getPayload();
+    if(settings->loggingOnlyFilteredMessages)
+    {
+        if(pluginsEnabled)
+        {
+            pluginManager.decodeMsg(message, !QDltOptManager::getInstance()->issilentMode());
+        }
+        if(!qfile.checkFilter(message))
+        {
+            return false;
+        }
+    }
+
+    writeDLTMessageToFile(header,
+                         {payload.data(), static_cast<std::string_view::size_type>(payload.size())},
+                         ecuitem);
+    return true;
+}
 
 void MainWindow::createsplitfile()
 {
@@ -4753,6 +5058,7 @@ void MainWindow::SplitTriggered(QString fileName)
 
     // create new file; truncate if already exist
     outputfile.setFileName(fileName);
+    setActiveLog(QStringList(fileName));
     setCurrentFile(fileName);
 
     outputfileIsTemporary = false;
@@ -4812,7 +5118,11 @@ void MainWindow::updateIndex()
 
     for(int num=oldsize;num<qfile.size();num++)
     {
-     qmsg.setMsg(qfile.getMsg(num),true,settings->supportDLTv2Decoding);
+     const MessageId messageId = m_messageStore.messageIdForGlobalIndex(num);
+     if (messageId == kInvalidMessageId || !m_messageStore.message(messageId, qmsg))
+     {
+         continue;
+     }
      qmsg.setIndex(num);
 
      if ( true == pluginsEnabled ) // we check the general plugin enabled/disabled switch
@@ -4852,16 +5162,32 @@ void MainWindow::updateIndex()
             item = activeViewerPlugins.at(i);
             item->updateFileFinish();
         }
+
+        /* Repoint m_messageStore to updated file after live index growth */
+        m_messageStore.setFile(&qfile);
+
+        // Arm one redraw, coalescing any further growth until it fires; stays dormant when idle.
+        if(!drawTimer.isActive())
+        {
+            const int drawInterval = (settings->RefreshRate > 0) ? 1000 / settings->RefreshRate
+                                                                 : 1000 / DEFAULT_REFRESH_RATE;
+            drawTimer.start(drawInterval);
+        }
     }
 }
 
 void MainWindow::drawUpdatedView()
 {
+    if(m_liveFilterRefreshInProgress)
+    {
+        return;
+    }
+
     statusByteErrorsReceived->setText(QString("Recv Errors: %L1").arg(totalByteErrorsRcvd));
     statusBytesReceived->setText(QString("Recv: %L1").arg(totalBytesRcvd));
     statusSyncFoundReceived->setText(QString("Sync found: %L1").arg(totalSyncFoundRcvd));
 
-    tableModel->modelChanged();
+    m_tableModel->liveDataAppended();
 
     //Line below would resize the payload column automatically so that the whole content is readable
     //ui->tableView->resizeColumnToContents(11); //Column 11 is the payload column
@@ -4909,9 +5235,13 @@ void MainWindow::onTableViewSelectionChanged(const QItemSelection & selected, co
         //scroll manually because autoscroll is off
         ui->tableView->scrollTo(index);
 
-        msgIndex = qfile.getMsgFilterPos(index.row());
-        msg.setMsg(qfile.getMsgFilter(index.row()),true,settings->supportDLTv2Decoding);
-        msg.setIndex(qfile.getMsgFilterPos(index.row()));
+        const MessageId messageId = m_messageStore.messageIdForFilteredRow(index.row());
+        if (messageId == kInvalidMessageId || !m_messageStore.message(messageId, msg))
+        {
+            return;
+        }
+        msgIndex = m_messageStore.globalIndexForMessageId(messageId);
+        msg.setIndex(msgIndex);
         activeViewerPlugins = pluginManager.getViewerPlugins();
         activeDecoderPlugins = pluginManager.getDecoderPlugins();
 
@@ -5017,8 +5347,12 @@ void MainWindow::controlMessage_ReceiveControlMessage(EcuItem *ecuitem, const QD
                         [&](const qdlt::msg::payload::UnregisterContext& payload) {
                             controlMessage_UnregisterContext(msg.getEcuid(), payload.appid, payload.ctxid);
                         },
-                        [](const qdlt::msg::payload::SetLogLevel&) {
-                            // nothing to do
+                        [&](const qdlt::msg::payload::SetLogLevel& payload) {
+                            if(payload.status != 0) {
+                                ErrorMessage(QMessageBox::Warning, QString("DLT Viewer"),
+                                             QString("ECU \"%1\" rejected the set log level request (status %2).")
+                                                 .arg(ecuitem->id).arg(payload.status));
+                            }
                         },
                         [](const qdlt::msg::payload::Uninteresting& payload) {
                             qDebug() << "Received control message with id: " << payload.serviceId;
@@ -5122,6 +5456,12 @@ void MainWindow::controlMessage_SendControlMessage(EcuItem* ecuitem,DltMessage &
     {
         /* ECU is not connected */
         qDebug() << "ECU is not connected !!";
+        return;
+    }
+
+    qmsg.setType(QDltMsg::DltTypeControl);
+    if(!qmsg.matchesLogLevel(ecuitem->liveLogLevelForContext(appid, contid)))
+    {
         return;
     }
 
@@ -5355,6 +5695,20 @@ void MainWindow::on_action_menuDLT_Get_Log_Info_triggered()
 
 void MainWindow::controlMessage_SetLogLevel(EcuItem* ecuitem, QString app, QString con,
                                             int log_level) {
+    ecuitem->liveLogLevelRequested = true;
+    if(auto *appitem = ecuitem->find(app))
+    {
+        for(int i = 0; i < appitem->childCount(); ++i)
+        {
+            auto *context = static_cast<ContextItem *>(appitem->child(i));
+            if(context->id == con)
+            {
+                context->liveLogLevel = log_level;
+                break;
+            }
+        }
+    }
+
     DltServiceSetLogLevel req;
     req.service_id = DLT_SERVICE_ID_SET_LOG_LEVEL;
     dlt_set_id(req.apid, app.toLatin1());
@@ -5788,30 +6142,6 @@ void MainWindow::controlMessage_UnregisterContext(QString ecuId,QString appId,QS
     }
 }
 
-void MainWindow::on_action_menuHelp_Support_triggered()
-{
-  QMessageBox msgBox(this);
-  msgBox.setWindowTitle("Mail-Support DLT");
-  msgBox.setTextFormat(Qt::RichText); //this is what makes the links clickable
-  QString text = "<a href='mailto:";
-  text.append(DLT_SUPPORT_MAIL_ADDRESS);
-  text.append("?Subject=DLT Question: [please add subject] ");//subject
-  text.append("&body=Please keep version information in mail:%0D%0ADLT Version: ").append(PACKAGE_VERSION).append("-");//body start
-  text.append(PACKAGE_VERSION_STATE);
-  text.append("-");
-  text.append(PACKAGE_REVISION);
-  text.append("%0D%0ABuild Date: ");
-  text.append(__DATE__);
-  text.append("-");
-  text.append(__TIME__).append("\nQt Version: ").append(QT_VERSION_STR);
-  text.append("'");//end body
-  text.append("><center>Mailto ").append(DLT_SUPPORT_NAME).append(" DLT-Viewer-Support:<br>");
-  text.append(DLT_SUPPORT_MAIL_ADDRESS).append("</center></a>");
-  msgBox.setText(text);
-  msgBox.setStandardButtons(QMessageBox::Ok);
-  msgBox.exec();
-}
-
 void MainWindow::on_action_menuHelp_Info_triggered()
 {
     QMessageBox::information(0, QString("DLT Viewer"),
@@ -5839,6 +6169,10 @@ void MainWindow::on_action_menuHelp_Info_triggered()
                              QString("Architecture: Little Endian\n\n")+
                          #endif
                              QString("(C) 2016,2025 BMW AG\n"));
+}
+
+void MainWindow::on_actionSubmit_Feedback_triggered(){
+    FeedbackSubmission::showDialog(this);
 }
 
 void MainWindow::on_action_menuHelp_Command_Line_triggered() {
@@ -5993,7 +6327,7 @@ void MainWindow::on_configWidget_itemSelectionChanged()
     ui->action_menuDLT_Get_Software_Version->setEnabled(ecuitem && ecuitem->connected && !appitem);
     ui->action_menuDLT_Store_Config->setEnabled(ecuitem && ecuitem->connected && !appitem);
     ui->action_menuDLT_Get_Log_Info->setEnabled(ecuitem && ecuitem->connected && !appitem);
-    ui->action_menuDLT_Set_Log_Level->setEnabled(conitem && ecuitem->connected);
+    ui->action_menuDLT_Set_Log_Level->setEnabled(conitem && ecuitem && ecuitem->connected);
     ui->action_menuDLT_Set_All_Log_Levels->setEnabled(ecuitem && ecuitem->connected && !appitem);
     ui->action_menuDLT_Reset_to_Factory_Default->setEnabled(ecuitem && ecuitem->connected && !appitem);
     ui->action_menuDLT_Send_Injection->setEnabled(ecuitem && ecuitem->connected && !appitem);
@@ -6357,10 +6691,12 @@ void MainWindow::stateChangedIP(QAbstractSocket::SocketState socketState)
 
 void MainWindow::on_action_menuSearch_Find_triggered()
 {
-    if (searchDlg->needTimeRangeReset() && qfile.size() > 0) {
+    if (m_searchDlg->needTimeRangeReset() && qfile.size() > 0) {
         QDltMsg firstMessage, lastMessage;
-        const bool success =
-                (qfile.getMsg(0, firstMessage) && qfile.getMsg(qfile.size() - 1, lastMessage));
+    const auto &allIds = m_messageStore.snapshotAllMessageIds();
+    const bool success = !allIds.empty()
+        && m_messageStore.message(allIds.front(), firstMessage)
+        && m_messageStore.message(allIds.back(), lastMessage);
         if (success) {
             qint64 firstTimestampMSecsSinceEpoch = firstMessage.getTime() * 1000 + firstMessage.getMicroseconds() / 1000;
             QDateTime firstTimestamp = QDateTime::fromMSecsSinceEpoch(firstTimestampMSecsSinceEpoch);
@@ -6368,12 +6704,12 @@ void MainWindow::on_action_menuSearch_Find_triggered()
             qint64 lastTimestampMSecsSinceEpoch = lastMessage.getTime() * 1000 + lastMessage.getMicroseconds() / 1000;
             QDateTime lastTimestamp = QDateTime::fromMSecsSinceEpoch(lastTimestampMSecsSinceEpoch);
 
-            searchDlg->setTimeRange(firstTimestamp, lastTimestamp);
+            m_searchDlg->setTimeRange(firstTimestamp, lastTimestamp);
         }
     }
 
-    searchDlg->open();
-    searchDlg->selectText();
+    m_searchDlg->open();
+    m_searchDlg->selectText();
 }
 
 //----------------------------------------------------------------------------
@@ -6471,7 +6807,7 @@ void MainWindow::updatePlugins() {
 }
 
 /* is called when the status of a plugin was changed ( disabled/enabled/show )  */
-void MainWindow::updatePlugin(PluginItem *item)
+bool MainWindow::updatePlugin(PluginItem *item)
 {
     item->takeChildren();
     bool ret = true;
@@ -6505,6 +6841,11 @@ void MainWindow::updatePlugin(PluginItem *item)
          {
             qDebug() << "Trigger autoload with version" << target_version_string;
             pluginsAutoload(target_version_string);
+            // Generic autoload only globs the version string; let the plugin run its own detection if nothing was loaded.
+            if ( item->getFilename().isEmpty() )
+              {
+              ret = item->getPlugin()->loadConfig(conffilename);
+              }
          }
      else // we eventually provoke an error message, but sometimes even a decoder plugin works with default settings
        {
@@ -6513,26 +6854,8 @@ void MainWindow::updatePlugin(PluginItem *item)
         //qDebug() << "Enable or show" << item->getPlugin()->getName() << __LINE__ << __FILE__;
         if ( false == ret )
         {
-            if ( true == QDltOptManager::getInstance()->issilentMode() )
-             {
-              QString err_header = "Plugin ";
-              err_header.append(item->getName());
-              QString err_body = err_header;
-              err_body.append(" returned error: ");
-              err_body.append(item->getPlugin()->error());
-              err_body.append(" in loadConfig!");
-              ErrorMessage(QMessageBox::Critical,err_header,err_body);
-             }
-             else
-             {
-              QString err_header = "Plugin Error: ";
-              err_header.append(item->getName());
-              QString err_body = err_header;
-              err_body.append(" returned error:\n");
-              err_body.append(item->getPlugin()->error());
-              err_body.append("\nin loadConfig!");
-              ErrorMessage(QMessageBox::Critical,err_header,err_body);
-             }
+            showPluginLoadConfigError(item->getName(), item->getPlugin()->error(),
+                                      QDltOptManager::getInstance()->issilentMode());
         }
         else if ( 0 < err_text.length() )
         {
@@ -6567,6 +6890,8 @@ void MainWindow::updatePlugin(PluginItem *item)
             item->dockWidget->hide();
         }
     }
+
+    return ret;
 }
 
 void MainWindow::versionString(const QDltMsg &msg)
@@ -6604,6 +6929,9 @@ void MainWindow::triggerPluginsAutoload()
 
 void MainWindow::pluginsAutoload(QString version)
 {
+    if (version.trimmed().isEmpty())
+        return;
+
     // Iterate through all enabled decoder plugins
     for(int num = 0; num < project.plugin->topLevelItemCount(); num++)
     {
@@ -6668,8 +6996,13 @@ void MainWindow::on_action_menuPlugin_Edit_triggered() {
         dlg.setName(item->getName());
         dlg.setPluginVersion(item->getPluginVersion());
         dlg.setPluginInterfaceVersion(item->getPluginInterfaceVersion());
-        dlg.setFilename(item->getFilename());
         dlg.setMode(item->getMode());
+        // Keep dialog filename in sync with the value currently shown in plugin view.
+        const QString displayedFilename = item->text(2);
+        if (item->getFilename() != displayedFilename) {
+            item->setFilename(displayedFilename);
+        }
+        dlg.setFilename(item->getFilename());
         if(!item->getPlugin()->isViewer())
             dlg.removeMode(2); // remove show mode, if no viewer plugin
         dlg.setType(item->getType());
@@ -6681,34 +7014,41 @@ void MainWindow::on_action_menuPlugin_Edit_triggered() {
                 callInitFile = false;
             if(dlg.getMode() == QDltPlugin::ModeShow && item->getMode() != QDltPlugin::ModeDisable)
                 callInitFile = false;
-            if(item->getFilename() != dlg.getFilename())
+            const bool pluginFilenameChanged = item->getFilename() != dlg.getFilename();
+            if(pluginFilenameChanged)
                 callInitFile = true;
 
-            const bool reloadCurrentLog = callInitFile && !openFileNames.isEmpty();
+            bool reloadCurrentLog = callInitFile && !openFileNames.isEmpty();
             m_suppressPluginSelectionRefresh = reloadCurrentLog;
 
-            if (reloadCurrentLog)
-            {
-                clearSelection();
-                tableModel->setForceEmpty(true);
-                tableModel->modelChanged();
-            }
-
+            const QString previousFilename = item->getFilename();
+            const int previousMode = item->getMode();
+            const int previousType = item->getType();
             item->setFilename( dlg.getFilename() );
             item->setMode( dlg.getMode() );
             item->setType( dlg.getType() );
 
             /* update plugin item */
-            updatePlugin(item);
+            if (!updatePlugin(item)) {
+                item->setFilename(previousFilename);
+                item->setMode(previousMode);
+                item->setType(previousType);
+                item->update();
+                reloadCurrentLog = false;
+                callInitFile = false;
+            }
             item->savePluginModeToSettings();
 
             if (reloadCurrentLog)
             {
+                clearSelection();
+                m_tableModel->setForceEmpty(true);
+                m_tableModel->modelChanged();
                 syncCheckBoxesAndMenu();
                 applyConfigEnabled(false);
                 filterUpdate();
+                m_suppressPluginAutoload = pluginFilenameChanged;
                 reloadLogFile(false);
-                triggerPluginsAutoload();
                 callInitFile = false;
             }
 
@@ -6858,7 +7198,8 @@ void MainWindow::filterIndexStart()
         }
     }
 
-    quint64 pos = qfile.getMsgFilterPos(index.row());
+    const MessageId messageId = m_messageStore.messageIdForFilteredRow(index.row());
+    const int pos = (messageId == kInvalidMessageId) ? -1 : m_messageStore.globalIndexForMessageId(messageId);
     ui->lineEditFilterStart->setText(QString("%1").arg(pos));
 }
 
@@ -6883,7 +7224,8 @@ void MainWindow::filterIndexEnd()
         }
     }
 
-    quint64 pos = qfile.getMsgFilterPos(index.row());
+    const MessageId messageId = m_messageStore.messageIdForFilteredRow(index.row());
+    const int pos = (messageId == kInvalidMessageId) ? -1 : m_messageStore.globalIndexForMessageId(messageId);
     ui->lineEditFilterEnd->setText(QString("%1").arg(pos));
 }
 
@@ -6891,9 +7233,20 @@ void MainWindow::filterIndexEnd()
 void MainWindow::splitLogsEcuid()
 {
     QAbstractTableModel* sourceModel = qobject_cast<QAbstractTableModel*>(ui->tableView->model());
+    if (!sourceModel) {
+        QMessageBox::warning(this, "Warning", "No source model available for ECU grouping.");
+        return;
+    }
     int rowCount = sourceModel->rowCount();
     if (qfile.getNumberOfFiles() > 0) {
-        filtergrouplogs *filterLogsEcuid = new filtergrouplogs(this);
+        CFilterGroupLogs *filterLogsEcuid = new CFilterGroupLogs(this);
+        filterLogsEcuid->setDltFile(&qfile);
+        filterLogsEcuid->setPluginManager(&pluginManager);
+        filterLogsEcuid->setMessageStore(&m_messageStore);
+        filterLogsEcuid->setIndexService(&m_indexService);
+        filterLogsEcuid->setDecodeCacheService(&m_decodeCacheService);
+        filterLogsEcuid->setSourceModel(sourceModel);
+
         // Get the path of the currently loaded DLT file
         QString currentFilePath = qfile.getFileName(0);
         QStringList ecuIds = filterLogsEcuid->extractEcuIds(currentFilePath);
@@ -6918,12 +7271,6 @@ void MainWindow::splitLogsEcuid()
                 return;
             }
         }
-
-        // Set up all necessary references
-        filterLogsEcuid->setSourceModel(sourceModel);
-        filterLogsEcuid->setDltFile(&qfile);
-        filterLogsEcuid->setPluginManager(&pluginManager);
-
         filterLogsEcuid->ecuIdTabs();
     } else {
         QMessageBox::warning(this, "Warning", "No DLT file is currently loaded.");
@@ -6940,34 +7287,36 @@ void MainWindow::showCrlfMessages()
         return;
     }
     // Check if CRLF window already exists
-    if (crlfFilterWindow) {
-        crlfFilterWindow->refreshWindow();
-        crlfFilterWindow->showAndActivate();
+    if (m_crlfFilterWindow) {
+        m_crlfFilterWindow->refreshWindow();
+        m_crlfFilterWindow->showAndActivate();
         return;
     }
     // Create new CRLF window
-    crlfFilterWindow = new CrlfFilterWindow(this);
-    crlfFilterWindow->setSourceModel(tableModel);
-    crlfFilterWindow->setDltFile(&qfile);
-    crlfFilterWindow->setPluginManager(&pluginManager);
+    m_crlfFilterWindow = new CrlfFilterWindow(this);
+    m_crlfFilterWindow->setSourceModel(m_tableModel);
+    m_crlfFilterWindow->setDltFile(&qfile);
+    m_crlfFilterWindow->setPluginManager(&pluginManager);
+    m_crlfFilterWindow->setMessageStore(&m_messageStore);
+    m_crlfFilterWindow->setIndexService(&m_indexService);
+    m_crlfFilterWindow->setDecodeCacheService(&m_decodeCacheService);
     
     // Connect navigation signal to allow double-click navigation to main window
-    connect(crlfFilterWindow, &CrlfFilterWindow::jumpToMessageRequested, this, &MainWindow::jump_to_line);
+    connect(m_crlfFilterWindow, &CrlfFilterWindow::jumpToMessageRequested, this, &MainWindow::jump_to_line);
     // Add connection to handle main window closing
-    connect(this, &MainWindow::destroyed, crlfFilterWindow, &CrlfFilterWindow::cleanup);
+    connect(this, &MainWindow::destroyed, m_crlfFilterWindow, &CrlfFilterWindow::cleanup);
     
     // Connect to handle CRLF window closing to reset the pointer
-    connect(crlfFilterWindow, &QObject::destroyed, this, [this]() {
-        crlfFilterWindow = nullptr;
+    connect(m_crlfFilterWindow, &QObject::destroyed, this, [this]() {
+        m_crlfFilterWindow = nullptr;
     });
     // Create and show the CRLF filter window
-    crlfFilterWindow->createCrlfWindow();
+    m_crlfFilterWindow->createCrlfWindow();
 }
 
 void MainWindow::filterAddTable() {
     QModelIndexList list = ui->tableView->selectionModel()->selection().indexes();
     QDltMsg msg;
-    QByteArray data;
 
     if(list.count()<=0)
     {
@@ -6986,9 +7335,14 @@ void MainWindow::filterAddTable() {
         }
     }
 
-    data = qfile.getMsgFilter(index.row());
-    msg.setMsg(data,true,settings->supportDLTv2Decoding);
-    msg.setIndex(qfile.getMsgFilterPos(index.row()));
+    const MessageId messageId = m_messageStore.messageIdForFilteredRow(index.row());
+    if (messageId == kInvalidMessageId || !m_messageStore.message(messageId, msg))
+    {
+        QMessageBox::critical(0, QString("DLT Viewer"),
+                              QString("Unable to resolve selected message"));
+        return;
+    }
+    msg.setIndex(m_messageStore.globalIndexForMessageId(messageId));
 
     /* decode message if necessary */
     iterateDecodersForMsg(msg,!QDltOptManager::getInstance()->issilentMode());
@@ -7010,6 +7364,7 @@ void MainWindow::filterAddTable() {
         project.filter->addTopLevelItem(item);
         filterDialogRead(dlg,item);
         filterIsChanged = true;
+        filterCountChanged();
     }
 }
 
@@ -7064,6 +7419,7 @@ void MainWindow::filterAdd()
         project.filter->addTopLevelItem(item);
         filterDialogRead(dlg,item);
         filterIsChanged = true;
+        filterCountChanged();
     }
 }
 
@@ -7113,6 +7469,7 @@ void MainWindow::on_action_menuFilter_Add_triggered() {
         project.filter->addTopLevelItem(item);
         filterDialogRead(dlg,item);
         filterIsChanged = true;
+        filterCountChanged();
     }
 }
 
@@ -7287,29 +7644,19 @@ void MainWindow::filterDialogRead(FilterDialog &dlg,FilterItem* item)
     }
     if(item->filter.isMarker())
     {
-        tableModel->modelChanged();
-        QVector<qint64> indices;
-        if(qfile.isFilter())
-        {
-            indices = qfile.getIndexFilter();
-        }
-        else
-        {
-            indices.reserve(qfile.size());
-            for(int i = 0; i < qfile.size(); i++)
-            {
-                indices.append(i);
-            }
-        }
-
-        dltIndexer->recomputeMarkerCounts(qfile.getFilterList(), indices);
+        // Row highlighting comes from qfile->checkMarker() per message and takes
+        // effect immediately; the aggregate marker count is only ever displayed
+        // by the on-demand "Marked Message Count" action (findFilteredLines()),
+        // which always recomputes it fresh. Recomputing it here too would just
+        // repeat a full-file scan for a result nothing reads.
+        m_tableModel->modelChanged();
     }
 }
 
 //findFiltered Lines is used for segregating the number of lines filtered per filter.
 //previousFilterMap is used for checking if the same color is used for the same filter.
 //If same color is used it will not be counted else, it will check the count again.
-void MainWindow::findFilteredLines()
+bool MainWindow::findFilteredLines()
 {
     filterCountMap.clear();
 
@@ -7348,12 +7695,34 @@ void MainWindow::findFilteredLines()
                 QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
             });
 
+        // QProgressDialog::closeEvent() (title-bar close, since there's no visible
+        // Cancel button) only emits canceled() directly - it does not go through
+        // the cancel() slot, so QProgressDialog::wasCanceled() stays false for that
+        // path. Track cancellation ourselves instead of relying on wasCanceled().
+        bool cancelledByUser = false;
+        QMetaObject::Connection c3 = connect(
+            &progress, &QProgressDialog::canceled,
+            this, [&](){
+                cancelledByUser = true;
+                dltIndexer->cancelMarkerCount();
+            });
+
         progress.show();
         dltIndexer->recomputeMarkerCounts(qfile.getFilterList(), indices);
+        const bool wasCancelled = cancelledByUser;
         progress.setValue(progress.maximum());
 
         disconnect(c1);
         disconnect(c2);
+        disconnect(c3);
+
+        if(wasCancelled)
+        {
+            // Counts are incomplete; keep whatever was shown before rather than
+            // presenting a partial scan as if it were the final result.
+            return false;
+        }
+
         const QMap<QString, int> markerCounts = dltIndexer->getMarkerCounts();
 
         // Rebuild marker list from currently loaded filters (including .dlf loaded ones).
@@ -7374,7 +7743,7 @@ void MainWindow::findFilteredLines()
             {
                 if(wi->type() == filtergroup_type) continue;
                 FilterItem *item = static_cast<FilterItem*>(wi);
-                if(item && item->filter.isMarker() && item->filter.enableFilter)
+                if(item->filter.isMarker() && item->filter.enableFilter)
                 {
                     const QString &filterName = item->filter.name;
                     filterCountMap[filterName] = markerCounts.value(filterName, 0);
@@ -7384,6 +7753,7 @@ void MainWindow::findFilteredLines()
     }
 
     totalMessages = (ui->tableView->model() != nullptr) ? ui->tableView->model()->rowCount() : 0;
+    return true;
 }
 
 //The function is triggered when "Marked Message Count" is clicked in the filter's custom menu.
@@ -7391,7 +7761,8 @@ void MainWindow::findFilteredLines()
 //generates a dialog for displaying the marked messages count.
 void MainWindow::on_actionFiltered_Message_Count_triggered(){
 
-  findFilteredLines();
+  if(!findFilteredLines())
+      return; // user cancelled the progress dialog; nothing complete to show
 
   QDialog *dialog = new QDialog(this);
      dialog->setWindowTitle("Filtered Message Counts");
@@ -7452,6 +7823,7 @@ void MainWindow::on_action_menuFilter_Duplicate_triggered() {
             project.filter->addTopLevelItem(newitem);
             filterDialogRead(dlg,newitem);
             filterIsChanged = true;
+            filterCountChanged();
         }
     }
     else {
@@ -7483,6 +7855,7 @@ void MainWindow::on_action_menuFilter_Edit_triggered()
         {
             filterDialogRead(dlg,item);
             filterIsChanged = true;
+            filterCountChanged();
         }
     }
     else {
@@ -7523,39 +7896,39 @@ void MainWindow::onactionmenuFilter_SetAllActiveTriggered()
     else
         return;
 
-    auto setItemActive = [](QTreeWidgetItem *item, bool active) {
+    auto setItemActive = [](QTreeWidgetItem *item) {
         if(item->type() == filtergroup_type)
         {
-            item->setCheckState(0, active ? Qt::Checked : Qt::Unchecked);
+            item->setCheckState(0, Qt::Checked);
             for(int i = 0; i < item->childCount(); i++)
             {
                 if(item->child(i)->type() == filtergroup_type) continue;
                 FilterItem *child = (FilterItem*)item->child(i);
-                child->filter.enableFilter = active;
-                child->setCheckState(0, active ? Qt::Checked : Qt::Unchecked);
+                child->filter.enableFilter = true;
+                child->setCheckState(0, Qt::Checked);
             }
         }
         else
         {
             FilterItem *tmp = (FilterItem*)item;
-            tmp->filter.enableFilter = active;
-            tmp->setCheckState(0, active ? Qt::Checked : Qt::Unchecked);
+            tmp->filter.enableFilter = true;
+            tmp->setCheckState(0, Qt::Checked);
         }
     };
 
     if(widget->selectedItems().size())
     {
         for(auto *sel : widget->selectedItems())
-            setItemActive(sel, true);
+            setItemActive(sel);
     }
     else
     {
         for(int i = 0; i < widget->topLevelItemCount(); i++)
-            setItemActive(widget->topLevelItem(i), true);
+            setItemActive(widget->topLevelItem(i));
     }
 
+    /* Defer the actual (re-)filtering/marker update until Apply Configuration is clicked. */
     applyConfigEnabled(true);
-    on_filterWidget_itemSelectionChanged();
 }
 
 void MainWindow::onactionmenuFilter_SetAllInactiveTriggered()
@@ -7600,21 +7973,23 @@ void MainWindow::onactionmenuFilter_SetAllInactiveTriggered()
             setItemInactive(widget->topLevelItem(i));
     }
 
+    /* Defer the actual (re-)filtering/marker update until Apply Configuration is clicked. */
     applyConfigEnabled(true);
-    on_filterWidget_itemSelectionChanged();
 }
 
 void MainWindow::on_action_menuFilter_Clear_all_triggered()
 {
     /* delete complete filter list */
     project.filter->clear();
-    applyConfigEnabled(true);
+    filterCountChanged();
     filterIsChanged = false;
 }
 
 void MainWindow::filterUpdate()
 {
     /* update all filters from filter configuration to DLT filter list */
+
+    /* clear old filter list */
     qfile.clearFilter();
 
     auto processFilterItem = [this](FilterItem *item) {
@@ -7623,30 +7998,35 @@ void MainWindow::filterUpdate()
 
         if(item->filter.isMarker())
         {
-            item->setBackground(1, QColor(item->filter.filterColour));
-            item->setForeground(1, DltUiUtils::optimalTextColor(QColor(item->filter.filterColour)));
+            item->setBackground(1,QColor(item->filter.filterColour));
+            item->setForeground(1,DltUiUtils::optimalTextColor(QColor(item->filter.filterColour)));
         }
         else
         {
-            item->setBackground(1, QColor(0xff, 0xff, 0xff));
-            item->setForeground(1, DltUiUtils::optimalTextColor(QColor(0xff, 0xff, 0xff)));
-            if(QDltSettingsManager::UI_Colour::UI_Dark == QDltSettingsManager::getInstance()->uiColour)
+            item->setBackground(1,QColor(0xff,0xff,0xff));
+            item->setForeground(1,DltUiUtils::optimalTextColor(QColor(0xff,0xff,0xff)));
+
+            if (QDltSettingsManager::UI_Colour::UI_Dark == QDltSettingsManager::getInstance()->uiColour)
             {
-                item->setBackground(1, QColor(31, 31, 31));
-                item->setForeground(1, DltUiUtils::optimalTextColor(QColor(31, 31, 31)));
+                item->setBackground(1,QColor(31,31,31));
+                item->setForeground(1,DltUiUtils::optimalTextColor(QColor(31,31,31)));
             }
         }
 
         if(filter->enableRegexp_Appid || filter->enableRegexp_Context || filter->enableRegexp_Header || filter->enableRegexp_Payload)
         {
             if(!filter->compileRegexps())
+            {
+                // This is also validated in the UI part
                 qDebug() << "Error compiling a regexp\nin" << __FILE__ << __LINE__;
+            }
         }
 
         qfile.addFilter(filter);
     };
 
-    for(int num = 0; num < project.filter->topLevelItemCount(); num++)
+    /* iterate through all filters, including the ones inside filter groups */
+    for(int num = 0; num < project.filter->topLevelItemCount (); num++)
     {
         QTreeWidgetItem *topItem = project.filter->topLevelItem(num);
         if(topItem->type() == filtergroup_type)
@@ -7663,12 +8043,22 @@ void MainWindow::filterUpdate()
         }
     }
 
+    // resize active column automatically
     project.filter->resizeColumnToContents(0);
     qfile.updateSortedFilter();
 }
 
 void MainWindow::on_tableView_customContextMenuRequested(QPoint pos)
 {
+    const QModelIndex clickedIndex = ui->tableView->indexAt(pos);
+    if(clickedIndex.isValid() && ui->tableView->selectionModel() &&
+       !ui->tableView->selectionModel()->isRowSelected(clickedIndex.row(), clickedIndex.parent()))
+    {
+        ui->tableView->selectionModel()->setCurrentIndex(
+            clickedIndex,
+            QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    }
+
     /* show custom pop menu  for configuration */
     QPoint globalPos = ui->tableView->mapToGlobal(pos);
     QMenu menu(ui->tableView);
@@ -7982,22 +8372,29 @@ void MainWindow::dropEvent(QDropEvent *event)
                     QDltPlugin* plugin = pluginManager.findPlugin(item);
                     if(plugin)
                     {
-                        plugin->loadConfig(filename);
-                        for(int num = 0; num < project.plugin->topLevelItemCount (); num++)
+                        // Report load failures; otherwise drag-and-drop silently appears successful.
+                        if (!plugin->loadConfig(filename))
                         {
-                            PluginItem *pluginitem = (PluginItem*)project.plugin->topLevelItem(num);
-                            if(pluginitem->getPlugin() == plugin)
+                            showPluginLoadConfigError(plugin->name(), plugin->error(), false);
+                        }
+                        else
+                        {
+                            for(int num = 0; num < project.plugin->topLevelItemCount (); num++)
                             {
-                                /* update plugin */
-                                pluginitem->setFilename( filename );
+                                PluginItem *pluginitem = (PluginItem*)project.plugin->topLevelItem(num);
+                                if(pluginitem->getPlugin() == plugin)
+                                {
+                                    /* update plugin */
+                                    pluginitem->setFilename( filename );
 
-                                /* update plugin item */
-                                updatePlugin(pluginitem);
-                                applyConfigEnabled(true);
+                                    /* update plugin item */
+                                    updatePlugin(pluginitem);
+                                    applyConfigEnabled(true);
 
-                                ui->tabWidget->setCurrentWidget(ui->tabPlugin);
+                                    ui->tabWidget->setCurrentWidget(ui->tabPlugin);
 
-                                break;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -8006,15 +8403,7 @@ void MainWindow::dropEvent(QDropEvent *event)
         }
         if(!importFilenames.isEmpty())
         {
-            on_action_menuFile_Clear_triggered();
-            QDltImporter *importerThread = new QDltImporter(&outputfile,importFilenames);
-            importerThread->setPcapPorts(settings->importerPcapPorts);
-            connect(importerThread, &QDltImporter::progress,    this, &MainWindow::progress);
-            connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-            connect(importerThread, &QDltImporter::finished,    importerThread, &QObject::deleteLater);
-            statusProgressBar->show();
-            importerThread->setPriority(QThread::LowPriority);
-            importerThread->start();
+            startImport(importFilenames, true);
         }
         if(!filenames.isEmpty())
         {
@@ -8048,8 +8437,6 @@ void MainWindow::on_pluginWidget_itemExpanded(QTreeWidgetItem* item)
 
 void MainWindow::on_filterWidget_itemClicked(QTreeWidgetItem *item, int column)
 {
-    on_filterWidget_itemSelectionChanged();
-
     if(column == 0)
     {
         if(item->type() == filtergroup_type)
@@ -8068,8 +8455,15 @@ void MainWindow::on_filterWidget_itemClicked(QTreeWidgetItem *item, int column)
         {
             FilterItem *tmp = (FilterItem*)item;
             tmp->filter.enableFilter = (tmp->checkState(column) == Qt::Checked);
-        }
+        } active filter list or repaint the table here.
+         * Toggling the checkbox must only be a pending change - it must not
+         * take effect (e.g. remove marker colours) until the user explicitly
+         * clicks "Apply Configuration", which re-runs the CFI. */
         applyConfigEnabled(true);
+    }
+    else
+    {
+        on_filterWidget_itemSelectionChanged();
     }
 }
 
@@ -8077,7 +8471,25 @@ void MainWindow::iterateDecodersForMsg(QDltMsg &msg, int triggeredByUser)
 {
     if ( pluginsEnabled == true )
     {
-    pluginManager.decodeMsg(msg,triggeredByUser);
+        const int index = msg.getIndex();
+        if (index >= 0 && index < qfile.size())
+        {
+            QDltMsg decoded;
+            const bool decodeEnabled = true;
+            if (m_decodeCacheService.message(&qfile,
+                                             &pluginManager,
+                                             index,
+                                             decodeEnabled,
+                                             triggeredByUser,
+                                             decoded,
+                                             true))
+            {
+                msg = decoded;
+                return;
+            }
+        }
+
+        (void)m_decodeCacheService.decode(&pluginManager, triggeredByUser, msg);
     }
 }
 
@@ -8255,7 +8667,7 @@ bool MainWindow::jump_to_line(int line)
     else if(project.settings->showPayload == 1)
         column = FieldNames::Payload;
 
-    QModelIndex idx = tableModel->index(row, column, QModelIndex());
+    QModelIndex idx = m_tableModel->index(row, column, QModelIndex());
     ui->tableView->scrollTo(idx, QAbstractItemView::PositionAtTop);
     ui->tableView->selectionModel()->select(idx, QItemSelectionModel::Select|QItemSelectionModel::Rows);
     ui->tableView->setFocus();
@@ -8283,21 +8695,68 @@ void MainWindow::on_actionJump_To_triggered()
 
 void MainWindow::on_actionToggle_FiltersEnabled_triggered(bool checked)
 {
-    ui->filtersEnabled->setChecked(checked);
+    filtersEnabled = checked;
+    QDltSettingsManager::getInstance()->setValue("startup/filtersEnabled", filtersEnabled);
+    dltIndexer->setFiltersEnabled(filtersEnabled);
+
+    if(!filtersEnabled)
+    {
+        /* Sorting only makes sense with filters enabled */
+        QDltSettingsManager::getInstance()->setValue("startup/sortByTimeEnabled", false);
+        QDltSettingsManager::getInstance()->setValue("startup/sortByTimestampEnabled", false);
+    }
+
+    /* Update dependent UI controls */
+    ui->checkBoxFilterRange->setEnabled(filtersEnabled);
+    ui->lineEditFilterStart->setEnabled(ui->checkBoxFilterRange->isChecked() && filtersEnabled);
+    ui->lineEditFilterEnd->setEnabled(ui->checkBoxFilterRange->isChecked() && filtersEnabled);
+    if(!filtersEnabled)
+    {
+        ui->checkBoxFilterRange->setStyleSheet("QCheckBox:disabled { color: gray; }");
+        ui->lineEditFilterStart->setStyleSheet("QLineEdit:disabled { color: gray; background-color: #efefef; }");
+        ui->lineEditFilterEnd->setStyleSheet("QLineEdit:disabled { color: gray; background-color: #efefef; }");
+    }
+    else
+    {
+        ui->checkBoxFilterRange->setStyleSheet("");
+        ui->lineEditFilterStart->setStyleSheet("");
+        ui->lineEditFilterEnd->setStyleSheet("");
+    }
+
+    syncCheckBoxesAndMenu();
+
     ui->applyConfig->setFocus(); // have to set different focus first, so that scrollTo() works
     on_applyConfig_clicked();
 }
 
 void MainWindow::on_actionToggle_SortByTimeEnabled_triggered(bool checked)
 {
-    ui->checkBoxSortByTime->setChecked(checked);
+    if(!filtersEnabled)
+    {
+        QDltSettingsManager::getInstance()->setValue("startup/sortByTimeEnabled", false);
+        syncCheckBoxesAndMenu();
+        return;
+    }
+
+    QDltSettingsManager::getInstance()->setValue("startup/sortByTimeEnabled", checked);
+    syncCheckBoxesAndMenu();
+
     ui->applyConfig->setFocus(); // have to set different focus first, so that scrollTo() works
     on_applyConfig_clicked();
 }
 
 void MainWindow::on_actionSort_By_Timestamp_triggered(bool checked)
 {
-    ui->checkBoxSortByTimestamp->setChecked(checked);
+    if(!filtersEnabled)
+    {
+        QDltSettingsManager::getInstance()->setValue("startup/sortByTimestampEnabled", false);
+        syncCheckBoxesAndMenu();
+        return;
+    }
+
+    QDltSettingsManager::getInstance()->setValue("startup/sortByTimestampEnabled", checked);
+    syncCheckBoxesAndMenu();
+
     ui->applyConfig->setFocus(); // have to set different focus first, so that scrollTo() works
     on_applyConfig_clicked();
 }
@@ -8330,61 +8789,10 @@ void MainWindow::on_actionDisconnectAll_triggered()
 void MainWindow::on_actionToggle_PluginsEnabled_triggered(bool checked)
 {
     pluginsEnabled = checked;
-    ui->pluginsEnabled->setChecked(pluginsEnabled); // set checkbox in UI
     QDltSettingsManager::getInstance()->setValue("startup/pluginsEnabled", pluginsEnabled);
     dltIndexer->setPluginsEnabled(pluginsEnabled);
     ui->applyConfig->setFocus(); // have to set different focus first, so that scrollTo() works
     syncCheckBoxesAndMenu();
-    applyConfigEnabled(true);
-}
-
-/* This one is called when the checkbox "Plugins Enabled" is checked/unchecked */
-void MainWindow::on_pluginsEnabled_toggled(bool checked)
-{
-    pluginsEnabled = checked;
-    QDltSettingsManager::getInstance()->setValue("startup/pluginsEnabled", pluginsEnabled); // set settings
-    dltIndexer->setPluginsEnabled(pluginsEnabled); // inform indexer
-    // now we should correlate the "plugin menu entry to disable / enable"
-    syncCheckBoxesAndMenu();
-    applyConfigEnabled(true);
-}
-
-void MainWindow::on_filtersEnabled_toggled(bool checked)
-{
-    //QDltSettingsManager::getInstance()->setValue("startup/filtersEnabled", checked);
-    QDltSettingsManager::getInstance()->setValue("startup/filtersEnabled", checked);
-    ui->checkBoxSortByTime->setEnabled(checked);
-    ui->checkBoxSortByTimestamp->setEnabled(checked);
-    ui->checkBoxFilterRange->setEnabled(checked);
-    ui->lineEditFilterStart->setEnabled(ui->checkBoxFilterRange->isChecked() && checked);
-    ui->lineEditFilterEnd->setEnabled(ui->checkBoxFilterRange->isChecked() && checked);
-
-    applyConfigEnabled(true);
-}
-
-void MainWindow::on_checkBoxSortByTime_toggled(bool checked)
-{
-    QDltSettingsManager::getInstance()->setValue("startup/sortByTimeEnabled", checked);
-    if(checked)
-    {
-        QDltSettingsManager::getInstance()->setValue("startup/sortByTimestampEnabled", false);
-        ui->checkBoxSortByTimestamp->setChecked(false);
-    }
-    ui->actionToggle_SortByTimeEnabled->setChecked(ui->checkBoxSortByTime->isChecked());
-    ui->actionSort_By_Timestamp->setChecked(ui->checkBoxSortByTimestamp->isChecked());
-    applyConfigEnabled(true);
-}
-
-void MainWindow::on_checkBoxSortByTimestamp_toggled(bool checked)
-{
-    if(checked)
-    {
-        QDltSettingsManager::getInstance()->setValue("startup/sortByTimeEnabled", false);
-        ui->checkBoxSortByTime->setChecked(false);
-    }
-    QDltSettingsManager::getInstance()->setValue("startup/sortByTimestampEnabled", checked);
-    ui->actionToggle_SortByTimeEnabled->setChecked(ui->checkBoxSortByTime->isChecked());
-    ui->actionSort_By_Timestamp->setChecked(ui->checkBoxSortByTimestamp->isChecked());
     applyConfigEnabled(true);
 }
 
@@ -8395,30 +8803,33 @@ void MainWindow::syncCheckBoxesAndMenu()
     for(auto& plugin : pluginList)
         plugin->configurationChanged();
 
-    ui->actionToggle_SortByTimeEnabled->setChecked(ui->checkBoxSortByTime->isChecked());
-    ui->actionSort_By_Timestamp->setChecked(ui->checkBoxSortByTimestamp->isChecked());
+    ui->actionToggle_PluginsEnabled->setChecked(pluginsEnabled);
+    ui->actionToggle_PluginsEnabled->setText(pluginsEnabled ? "Disable Plugins" : "Enable Plugins");
 
-    ui->actionToggle_PluginsEnabled->setChecked(ui->pluginsEnabled->isChecked());
-    if (ui->pluginsEnabled->isChecked())
-        {
-            ui->actionToggle_PluginsEnabled->setText("Disable Plugins");
-        }
-        else
-        {
-            ui->actionToggle_PluginsEnabled->setText("Enable Plugins");
-        }
+    ui->actionToggle_FiltersEnabled->setChecked(filtersEnabled);
+    ui->actionToggle_FiltersEnabled->setText(filtersEnabled ? "Disable Filters" : "Enable Filters");
 
-    ui->actionToggle_FiltersEnabled->setChecked(ui->filtersEnabled->isChecked());
-    if (ui->filtersEnabled->isChecked())
-        {
-            ui->actionToggle_FiltersEnabled->setText("Disable Filters");
-        }
-        else
-        {
-            ui->actionToggle_FiltersEnabled->setText("Enable Filters");
-        }
-
-
+    const bool sortByTimeEnabled = QDltSettingsManager::getInstance()->value("startup/sortByTimeEnabled", false).toBool();
+    const bool sortByTimestampEnabled = QDltSettingsManager::getInstance()->value("startup/sortByTimestampEnabled", false).toBool();
+    ui->actionToggle_SortByTimeEnabled->setEnabled(filtersEnabled);
+    ui->actionToggle_SortByTimeEnabled->setChecked(filtersEnabled && sortByTimeEnabled);
+    ui->actionSort_By_Timestamp->setEnabled(filtersEnabled);
+    ui->actionSort_By_Timestamp->setChecked(filtersEnabled && sortByTimestampEnabled);
+    ui->checkBoxFilterRange->setEnabled(filtersEnabled);
+    ui->lineEditFilterStart->setEnabled(ui->checkBoxFilterRange->isChecked() && filtersEnabled);
+    ui->lineEditFilterEnd->setEnabled(ui->checkBoxFilterRange->isChecked() && filtersEnabled);
+    if(!filtersEnabled)
+    {
+        ui->checkBoxFilterRange->setStyleSheet("QCheckBox:disabled { color: gray; }");
+        ui->lineEditFilterStart->setStyleSheet("QLineEdit:disabled { color: gray; background-color: #efefef; }");
+        ui->lineEditFilterEnd->setStyleSheet("QLineEdit:disabled { color: gray; background-color: #efefef; }");
+    }
+    else
+    {
+        ui->checkBoxFilterRange->setStyleSheet("");
+        ui->lineEditFilterStart->setStyleSheet("");
+        ui->lineEditFilterEnd->setStyleSheet("");
+    }
 }
 
 void MainWindow::on_applyConfig_clicked()
@@ -8445,15 +8856,17 @@ void MainWindow::saveSelection()
     for(int i=0;i<rows.count();i++)
     {
         int sr = rows.at(i).row();
-        previousSelection.append(qfile.getMsgFilterPos(sr));
-        //qDebug() << "Save Selection " << i << " at line " << qfile.getMsgFilterPos(sr);
+        const MessageId messageId = m_messageStore.messageIdForFilteredRow(sr);
+        const int globalIndex = (messageId == kInvalidMessageId) ? -1 : m_messageStore.globalIndexForMessageId(messageId);
+        previousSelection.append(globalIndex);
+        //qDebug() << "Save Selection " << i << " at line " << globalIndex;
     }
 }
 
-void MainWindow::restoreSelection()
+void MainWindow::restoreSelection(bool scrollToSelection)
 {
     int firstIndex = 0;
-    //QModelIndex scrollToTarget = tableModel->index(0, 0);
+    //QModelIndex scrollToTarget = m_tableModel->index(0, 0);
     QItemSelection newSelection;
 
     // clear current selection model
@@ -8485,7 +8898,7 @@ void MainWindow::restoreSelection()
             firstIndex = nearestIndex;
         }
 
-        QModelIndex idx = tableModel->index(nearestIndex, col);
+        QModelIndex idx = m_tableModel->index(nearestIndex, col);
 
         newSelection.select(idx, idx);
     }
@@ -8493,10 +8906,13 @@ void MainWindow::restoreSelection()
     // set all selections
     ui->tableView->selectionModel()->select(newSelection, QItemSelectionModel::Select|QItemSelectionModel::Rows);
 
-    // scroll to first selected row
-    ui->tableView->setFocus();  // focus must be set before scrollto is possible
-    QModelIndex idx = tableModel->index(firstIndex, col, QModelIndex());
-    ui->tableView->scrollTo(idx, QAbstractItemView::PositionAtTop);
+    if(scrollToSelection)
+    {
+        // scroll to first selected row
+        ui->tableView->setFocus();  // focus must be set before scrollto is possible
+        QModelIndex idx = m_tableModel->index(firstIndex, col, QModelIndex());
+        ui->tableView->scrollTo(idx, QAbstractItemView::PositionAtTop);
+    }
 }
 
 void MainWindow::on_tabWidget_currentChanged(int index)
@@ -8514,7 +8930,7 @@ void MainWindow::on_tabWidget_currentChanged(int index)
 void MainWindow::filterOrderChanged()
 {
     filterUpdate();
-    tableModel->modelChanged();
+    m_tableModel->modelChanged();
 }
 
 void MainWindow::filterCountChanged()
@@ -8522,7 +8938,7 @@ void MainWindow::filterCountChanged()
     // update filters on the DLT file itself
     filterUpdate();
     // update the currently shown table
-    tableModel->modelChanged();
+    m_tableModel->modelChanged();
     // enable the "Apply" button
     applyConfigEnabled(true);
     // update the menu entries based on current selection
@@ -8537,6 +8953,10 @@ void MainWindow::searchTableRenewed()
         ui->dockWidgetSearchIndex->show();
         ui->dockWidgetSearchIndex->setWindowTitle(hits);
     }
+    else
+    {
+        ui->dockWidgetSearchIndex->setWindowTitle("Search Results");
+    }
 }
 
 
@@ -8549,7 +8969,7 @@ void MainWindow::searchtable_cellSelected( QModelIndex index)
     if (! m_searchtableModel->get_SearchResultEntry(position, entry) )
         return;
 
-    tableModel->setLastSearchIndex(entry);
+    m_tableModel->setLastSearchIndex(entry);
     jump_to_line(entry);
 
 }
@@ -8697,7 +9117,7 @@ void MainWindow::on_actionMarker_triggered()
 
 void MainWindow::onAddActionToHistory()
 {
-    QString searchText = searchDlg->getText();
+    QString searchText = m_searchDlg->getText();
 
     if((!searchHistory.contains(searchText,Qt::CaseInsensitive)) && !searchText.isEmpty())
     {
@@ -8768,52 +9188,77 @@ void MainWindow::indexStart()
 
 void MainWindow::openSupportedFile(const QString& path)
 {
-    static const QStringList ext = QStringList() << ".dlt" << ".dlf" << ".dlp" << ".pcap" << ".mf4";
+    const QString suffix = QFileInfo(path).suffix().toLower();
 
-    auto result = std::find_if(ext.begin(), ext.end(),
-                               [&path](const QString& el) { return path.toLower().endsWith(el); });
-    switch (result - ext.begin()) {
-    case 0: /* this represents index in "ext" list */
-        openDltFile(QStringList() << path);
-        outputfileIsTemporary = false;
-        break;
-    case 1:
+    if (suffix == "dlt") {
+        onOpenTriggered(QStringList() << path);
+    } else if (suffix == "dlf") {
         openDlfFile(path, true);
-        break;
-    case 2:
+        reloadLogFile();
+    } else if (suffix == "dlp") {
         openDlpFile(path);
-        break;
-    case 3: {
-        QDltImporter* importerThread = new QDltImporter(&outputfile, path);
-        importerThread->setPcapPorts(settings->importerPcapPorts);
-        connect(importerThread, &QDltImporter::progress, this, &MainWindow::progress);
-        connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-        connect(importerThread, &QDltImporter::finished, importerThread, &QObject::deleteLater);
-        statusProgressBar->show();
-        importerThread->setPriority(QThread::LowPriority);
-        importerThread->start();
-    } break;
-    case 4: {
-        QDltImporter* importerThread = new QDltImporter(&outputfile, path);
-        importerThread->setPcapPorts(settings->importerPcapPorts);
-        connect(importerThread, &QDltImporter::progress, this, &MainWindow::progress);
-        connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
-        connect(importerThread, &QDltImporter::finished, importerThread, &QObject::deleteLater);
-        statusProgressBar->show();
-        importerThread->setPriority(QThread::LowPriority);
-        importerThread->start();
-    } break;
-    default:
-        break;
+    } else if (suffix == "pcap" || suffix == "mf4") {
+        startImport(QStringList() << path, true);
     }
+}
+
+void MainWindow::setActiveLog(const QStringList &files)
+{
+    outputFilePath = files;
+    importSourceNames.clear();
+    importPendingNames.clear();
+}
+
+void MainWindow::updateStatusFilename()
+{
+    QStringList sources = importSourceNames;
+    if (isImportRunning())
+        sources += importPendingNames;
+
+    QString name = (outputfileIsTemporary && !sources.isEmpty())
+                       ? QDir::toNativeSeparators(sources.join(", "))
+                       : outputfile.fileName();
+
+    if ( true == isDltFileReadOnly )
+    {
+        name += " (ReadOnly)";
+    }
+
+    const QFontMetrics fm(statusFilename->font());
+    statusFilename->setText(fm.elidedText(name, Qt::ElideLeft, statusFilename->width()));
+    statusFilename->setToolTip(name);
+}
+
+void MainWindow::startImport(const QStringList &files, bool clear)
+{
+    if (isImportRunning()) {
+        QMessageBox::warning(this, QString("DLT Viewer"),
+                             QString("An import is still running. Please wait until it has finished."));
+        return;
+    }
+    if (clear && !on_action_menuFile_Clear_triggered()) {
+        return; // never import into the currently open log
+    }
+    importPendingNames = files;
+
+    QDltImporter *importerThread = new QDltImporter(&outputfile, files);
+    m_importer = importerThread;
+    importerThread->setPcapPorts(settings->importerPcapPorts);
+    connect(importerThread, &QDltImporter::progress,    this, &MainWindow::progress);
+    connect(importerThread, &QDltImporter::resultReady, this, &MainWindow::handleImportResults);
+    connect(importerThread, &QDltImporter::finished,    importerThread, &QObject::deleteLater);
+    statusProgressBar->show();
+    importerThread->setPriority(QThread::LowPriority);
+    importerThread->start();
+    updateStatusFilename();
 }
 
 void MainWindow::on_checkBoxFilterRange_stateChanged(int arg1)
 {
     applyConfigEnabled(true);
 
-    ui->lineEditFilterStart->setEnabled(arg1==Qt::Checked);
-    ui->lineEditFilterEnd->setEnabled(arg1==Qt::Checked);
+    ui->lineEditFilterStart->setEnabled(arg1==Qt::Checked && filtersEnabled);
+    ui->lineEditFilterEnd->setEnabled(arg1==Qt::Checked && filtersEnabled);
 }
 
 void MainWindow::on_lineEditFilterStart_textChanged(const QString &arg1)
@@ -8828,8 +9273,26 @@ void MainWindow::on_lineEditFilterEnd_textChanged(const QString &arg1)
     applyConfigEnabled(true);
 }
 
-void MainWindow::handleImportResults(const QString &)
+void MainWindow::handleImportResults(const QString &importedFiles)
 {
+    // the importer reports the files that actually produced data, one per line
+    const QStringList imported = importedFiles.split('\n', Qt::SkipEmptyParts);
+    QStringList failed;
+    for (const QString &file : std::as_const(importPendingNames)) {
+        if (!imported.contains(file))
+            failed << QDir::toNativeSeparators(file);
+    }
+    importPendingNames.clear();
+
+    if (outputfileIsTemporary && !imported.isEmpty()) {
+        importSourceNames += imported;
+        outputFilePath = importSourceNames;
+    }
+    if (!failed.isEmpty()) {
+        QMessageBox::warning(this, QString("DLT Viewer"),
+                             QString("No data could be imported from:\n%1").arg(failed.join("\n")));
+    }
+
     statusProgressBar->hide();
     reloadLogFile();
 }

@@ -91,7 +91,7 @@ public:
       \param dst Daylight saving time - if true, adding automatically 3600 seconds on top.
       \return QString representing the the time of the message for specific time zone.
     */
-    QString getGmTimeWithOffsetString(qlonglong utcOffsetInSeconds, bool dst);
+    QString getGmTimeWithOffsetString(qlonglong utcOffsetInSeconds, bool dst) const;
 
     //! Get the time, microseconds part, of the DLT message, when the DLT message is logged.
     /*!
@@ -250,6 +250,14 @@ public:
       \param _subtype The subtype of the DLT message.
     */
     void setSubtype(unsigned char _subtype) { subtype = _subtype; }
+
+    //! Match a live severity threshold. Default accepts all types; Off accepts none.
+    bool matchesLogLevel(int maximumLevel) const
+    {
+        return maximumLevel == DltLogDefault ||
+               (maximumLevel >= DltLogFatal && maximumLevel <= DltLogVerbose &&
+                type == DltTypeLog && subtype >= DltLogFatal && subtype <= maximumLevel);
+    }
 
     //! Get the text of the subtype.
     /*!

@@ -39,6 +39,7 @@ QDltFile::QDltFile()
     sortByTimeFlag = false;
     sortByTimestampFlag = false;
 
+    recentRequestedIndices.fill(-1);
     cache.setMaxCost(1000);
     cacheEnable = true;
 }
@@ -46,6 +47,56 @@ QDltFile::QDltFile()
 QDltFile::~QDltFile()
 {
     clear();
+}
+
+bool QDltFile::shouldUseMessageCache(int index) const
+{
+    if(lastRequestedMsgIndex < 0)
+    {
+        lastRequestedMsgIndex = index;
+        sequentialAccessStreak = 0;
+        sequentialScanMode = false;
+        return true;
+    }
+
+    const int step = index - lastRequestedMsgIndex;
+    lastRequestedMsgIndex = index;
+
+    // Bulk scans typically read strictly adjacent rows. Disable cache churn after a short warm-up.
+    if(step == 1 || step == -1)
+    {
+        if(sequentialAccessStreak < 1024)
+        {
+            ++sequentialAccessStreak;
+        }
+        if(sequentialAccessStreak >= 32)
+        {
+            sequentialScanMode = true;
+        }
+        return !sequentialScanMode;
+    }
+
+    // Any non-adjacent jump indicates random/semi-random access, where cache helps again.
+    sequentialAccessStreak = 0;
+    sequentialScanMode = false;
+    return true;
+}
+
+bool QDltFile::shouldAdmitCacheInsertLocked(int index) const
+{
+    for(const int recentIndex : recentRequestedIndices)
+    {
+        if(recentIndex == index)
+        {
+            recentRequestedIndices[recentRequestedWritePos] = index;
+            recentRequestedWritePos = (recentRequestedWritePos + 1) % kRecentAccessWindow;
+            return true;
+        }
+    }
+
+    recentRequestedIndices[recentRequestedWritePos] = index;
+    recentRequestedWritePos = (recentRequestedWritePos + 1) % kRecentAccessWindow;
+    return false;
 }
 
 void QDltFile::setCacheSize(qsizetype cost)
@@ -62,6 +113,19 @@ void QDltFile::setCacheSize(qsizetype cost)
     }
 }
 
+void QDltFile::resetCacheAccessPattern()
+{
+    lastRequestedMsgIndex = -1;
+    sequentialAccessStreak = 0;
+    sequentialScanMode = false;
+}
+
+void QDltFile::setCacheSinglePassBypass(bool enabled)
+{
+    // Atomic store: no lock needed, getMsg() reads this flag without holding mutexQDlt.
+    cacheSinglePassBypass.store(enabled, std::memory_order_relaxed);
+}
+
 void QDltFile::setDLTv2Support(bool _dltv2Support)
 {
     dltv2Support = _dltv2Support;
@@ -74,6 +138,7 @@ bool QDltFile::getDLTv2Support() const
 
 void QDltFile::clear()
 {
+    QMutexLocker locker(&mutexQDlt);
     for(int num=0;num<files.size();num++)
     {
         if(files[num]->infile.isOpen()) {
@@ -84,11 +149,17 @@ void QDltFile::clear()
     files.clear();
 
     cache.clear();
+    lastRequestedMsgIndex = -1;
+    sequentialAccessStreak = 0;
+    sequentialScanMode = false;
+    recentRequestedIndices.fill(-1);
+    recentRequestedWritePos = 0;
 
     indexFilter.clear();
     indexFilterBase.clear();
 
     manualMarkerIndices.clear();
+    bumpSearchSnapshotGenerationLocked();
 }
 
 int QDltFile::getNumberOfFiles() const
@@ -98,15 +169,17 @@ int QDltFile::getNumberOfFiles() const
 
 void QDltFile::setDltIndex(QVector<qint64> &_indexAll, int num)
 {
+    QMutexLocker locker(&mutexQDlt);
     if(num<0 || num>=files.size())
     {
         return;
     }
 
     files[num]->indexAll = _indexAll;
+    bumpSearchSnapshotGenerationLocked();
 }
 
-int QDltFile::size() const
+int QDltFile::sizeLocked() const
 {
     int size=0;
     for(int num=0;num<files.size();num++)
@@ -118,8 +191,15 @@ int QDltFile::size() const
     return size;
 }
 
+int QDltFile::size() const
+{
+    QMutexLocker locker(&mutexQDlt);
+    return sizeLocked();
+}
+
 qint64 QDltFile::fileSize() const
 {
+    QMutexLocker locker(&mutexQDlt);
     qint64 size=0;
 
     for(int num=0;num<files.size();num++)
@@ -133,10 +213,11 @@ qint64 QDltFile::fileSize() const
 
 int QDltFile::sizeFilter() const
 {
+    QMutexLocker locker(&mutexQDlt);
     if(filterFlag)
         return indexFilter.size();
-    else
-        return size();
+
+    return sizeLocked();
 }
 
 int QDltFile::calculateHeaderSize(quint8 htyp)
@@ -171,13 +252,12 @@ void QDltFile::setManualMarkerIndices(const QList<unsigned long int> &indices)
         newSet.insert(static_cast<qint64>(idx));
     }
 
+    QMutexLocker locker(&mutexQDlt);
     if(newSet == manualMarkerIndices)
-    {
         return;
-    }
 
     manualMarkerIndices = std::move(newSet);
-    recomputeEffectiveIndexFilter();
+    recomputeEffectiveIndexFilterLocked();
 }
 
 bool QDltFile::open(QString _filename, bool append)
@@ -195,13 +275,20 @@ bool QDltFile::open(QString _filename, bool append)
 
     /* create new file item */
     QDltFileItem *item = new QDltFileItem();
-    files.append(item);
 
     /* set new filename */
     item->infile.setFileName(_filename);
 
     /* open the log file read only */
-    if(item->infile.open(QIODevice::ReadOnly)==false)
+    const bool opened = item->infile.open(QIODevice::ReadOnly);
+
+    {
+        QMutexLocker locker(&mutexQDlt);
+        files.append(item);
+        bumpSearchSnapshotGenerationLocked();
+    }
+
+    if(!opened)
     {
         /* open file failed */
         qWarning() << "open of file" << _filename << "failed";
@@ -234,6 +321,7 @@ quint64 QDltFile::getTotalMessageSize() {
 
 void QDltFile::clearIndex()
 {
+    QMutexLocker locker(&mutexQDlt);
     for(int num=0;num<files.size();num++)
     {
         files[num]->indexAll.clear();
@@ -243,6 +331,7 @@ void QDltFile::clearIndex()
     totalStorageSize = 0;
     totalPayloadSize = 0;
     totalMessageSize = 0;
+    bumpSearchSnapshotGenerationLocked();
 }
 
 bool QDltFile::createIndex()
@@ -259,7 +348,6 @@ bool QDltFile::createIndex()
     ret = updateIndex();
 
     //qDebug() << "Create index finished - " << size() << "messages found";
-    calculateTotalSizes();
 
     return ret;
 }
@@ -341,15 +429,19 @@ bool QDltFile::updateIndex()
         qint64 next_message_pos = 0;
         int counter_header = 0;
         quint16 message_length = 0;
+        quint16 dltMessageLengthOnly = 0; // message_length before the storage-header offset is added
+        quint8 current_htyp = 0;
         qint64 file_size = files[numFile]->infile.size();
         qint64 errors_in_file  = 0;
 
         quint8 progressNextCmdOutput=10;
         while(true)
         {
+            // Progress for command line conversions; callers can turn it off with setProgressOutputEnabled().
             if( (file_size>0) && ((pos*100/file_size)>=progressNextCmdOutput))
             {
-                qDebug() << "CI:" << pos*100/file_size << "%";
+                if(progressOutputEnabled)
+                    qDebug() << "CI:" << pos*100/file_size << "%";
                 progressNextCmdOutput+=10;
             }
 
@@ -375,6 +467,7 @@ bool QDltFile::updateIndex()
                     else if (counter_header==storageLength)
                     {
                         // Read DLT protocol version
+                        current_htyp = (unsigned char)cbuf[num];
                         version = (((unsigned char)cbuf[num])&0xe0)>>5;
                         if(version==1)
                         {
@@ -398,12 +491,15 @@ bool QDltFile::updateIndex()
                     {
                         // Read high byte of message length
                         counter_header = 0;
-                        message_length = (message_length<<8 | ((unsigned char)cbuf[num])) + storageLength;
+                        message_length = (message_length<<8 | ((unsigned char)cbuf[num]));
+                        dltMessageLengthOnly = message_length;
+                        message_length += storageLength;
                         next_message_pos = current_message_pos + message_length;
                         if(next_message_pos==file_size)
                         {
                             // last message found in file
                             files[numFile]->indexAll.append(current_message_pos);
+                            accumulateMessageSizeLocked(message_length, dltMessageLengthOnly, current_htyp);
                             break;
                         }
                         // speed up move directly to next message, if inside current buffer
@@ -455,6 +551,7 @@ bool QDltFile::updateIndex()
                     {
                         // Add message only when it is in the correct position in relationship to the last message
                         files[numFile]->indexAll.append(current_message_pos);
+                        accumulateMessageSizeLocked(message_length, dltMessageLengthOnly, current_htyp);
                         current_message_pos = pos+num-3;
                         counter_header = 3;
                         if(cbuf[num] == 0x01)
@@ -504,8 +601,11 @@ bool QDltFile::updateIndex()
 
 bool QDltFile::createIndexFilter()
 {
-    /* clear old index */
-    indexFilterBase.clear();
+    {
+        QMutexLocker locker(&mutexQDlt);
+        indexFilterBase.clear();
+        recomputeEffectiveIndexFilterLocked();
+    }
 
     return updateIndexFilter();
 }
@@ -514,16 +614,14 @@ bool QDltFile::updateIndexFilter()
 {
     QDltMsg msg;
     QByteArray buf;
-    int index;
+    QVector<qint64> newIndexFilterBase;
+    int index = 0;
 
-    /* update index filter by starting from last found index in list */
-
-    /* get lattest found index in filter list */
-    if(indexFilterBase.size()>0) {
-        index = indexFilterBase[indexFilterBase.size()-1] + 1;
-    }
-    else {
-        index = 0;
+    {
+        QMutexLocker locker(&mutexQDlt);
+        newIndexFilterBase = indexFilterBase;
+        if(!newIndexFilterBase.isEmpty())
+            index = static_cast<int>(newIndexFilterBase.last()) + 1;
     }
 
     quint8 progressNextCmdOutput=10;
@@ -540,13 +638,17 @@ bool QDltFile::updateIndexFilter()
             msg.setMsg(buf,true,dltv2Support);
             msg.setIndex(num);
             if(checkFilter(msg)) {
-                indexFilterBase.append(num);
+                newIndexFilterBase.append(num);
             }
         }
 
     }
 
-    recomputeEffectiveIndexFilter();
+    {
+        QMutexLocker locker(&mutexQDlt);
+        indexFilterBase = std::move(newIndexFilterBase);
+        recomputeEffectiveIndexFilterLocked();
+    }
 
     return true;
 }
@@ -573,41 +675,39 @@ void QDltFile::setFilterList(QDltFilterList &_filterList)
 
 void QDltFile::clearFilterIndex()
 {
-    /* clear old index */
+    QMutexLocker locker(&mutexQDlt);
     indexFilterBase.clear();
-    recomputeEffectiveIndexFilter();
+    recomputeEffectiveIndexFilterLocked();
 
 }
 
 void QDltFile::addFilterIndex (int index)
 {
+    QMutexLocker locker(&mutexQDlt);
     indexFilterBase.append(index);
-    if (manualMarkerIndices.isEmpty()) {
+    // Fast path: avoid aliasing indexFilter with indexFilterBase (which forces a full
+    // COW deep-copy of indexFilterBase on the next append) when there are no manual
+    // markers to merge in. This keeps live logging appends O(1) amortized.
+    if(manualMarkerIndices.isEmpty())
+    {
         indexFilter.append(index);
-    } else {
-        recomputeEffectiveIndexFilter();
+        bumpSearchSnapshotGenerationLocked();
+    }
+    else
+    {
+        recomputeEffectiveIndexFilterLocked();
     }
 }
 
 #ifdef USECOLOR
     QColor QDltFile::checkMarker(const QDltMsg &msg)
     {
-        if(!filterFlag)
-        {
-            return QColor();
-        }
-
         return filterList.checkMarker(msg);
     }
 
 #else
  QString QDltFile::checkMarker(const QDltMsg &msg)
  {
-     if(!filterFlag)
-     {
-         return QString(""); // invalid colour
-     }
-
      return filterList.checkMarker(msg);
  }
 #endif
@@ -615,6 +715,7 @@ void QDltFile::addFilterIndex (int index)
 
 QString QDltFile::getFileName(int num)
 {
+    QMutexLocker locker(&mutexQDlt);
     if(num<0 || num>=files.size())
         return QString();
 
@@ -623,6 +724,7 @@ QString QDltFile::getFileName(int num)
 
 int QDltFile::getFileMsgNumber(int num) const
 {
+    QMutexLocker locker(&mutexQDlt);
     if(num<0 || num>=files.size())
         return -1;
 
@@ -640,6 +742,12 @@ void QDltFile::close()
 }
 
 QByteArray QDltFile::getMsg(int index) const
+{
+    QMutexLocker locker(&mutexQDlt);
+    return getMsgLocked(index);
+}
+
+QByteArray QDltFile::getMsgLocked(int index) const
 {
     QByteArray buf;
     int num = 0;
@@ -679,8 +787,6 @@ QByteArray QDltFile::getMsg(int index) const
         return QByteArray();
     }
 
-    mutexQDlt.lock();
-
     QDltFileItem* file = files[num];
     const QDltFileItem* const_file = file;
     qint64 positionForIndex = const_file->indexAll[index];
@@ -689,7 +795,6 @@ QByteArray QDltFile::getMsg(int index) const
     if ( false == file->infile.seek(positionForIndex) )
     {
         qDebug() << "Seek error on " << positionForIndex << file->infile.fileName() << __FILE__ << __LINE__;
-        mutexQDlt.unlock();
         buf.clear();
         return buf;
     }
@@ -715,8 +820,6 @@ QByteArray QDltFile::getMsg(int index) const
          buf = file->infile.read(cal_index);
     }
 
-    mutexQDlt.unlock();
-
     /* return DLT message buffer */
     return buf;
 }
@@ -725,44 +828,316 @@ bool QDltFile::getMsg(int index,QDltMsg &msg)
 {
     bool result;
     QDltMsg *cacheMsg;
+    bool useCache = false;
 
-    // check if msg is already in cache
-    if(cacheEnable)
+    // Detect scan access patterns and avoid cache churn on sequential one-pass workloads.
+    if(cacheEnable && !cacheSinglePassBypass)
     {
         mutexQDlt.lock();
-        cacheMsg = cache[index];
-        if(cacheMsg)
+        useCache = shouldUseMessageCache(index);
+        if(useCache)
         {
-            // load from cache
-            msg = *cacheMsg;
-            mutexQDlt.unlock();
-            return true;
+            cacheMsg = cache[index];
+            if(cacheMsg)
+            {
+                // load from cache
+                msg = *cacheMsg;
+                mutexQDlt.unlock();
+                return true;
+            }
         }
         mutexQDlt.unlock();
     }
 
     // load message from DLT file
-    QByteArray data = getMsg(index);
-    if(data.isEmpty())
+    result = getMsgNoCache(index, msg);
+    if(!result)
         return false;
-    result = msg.setMsg(data,true,dltv2Support);
-    msg.setIndex(index);
 
     // store msg in cache
-    if(cacheEnable && result)
+    if(cacheEnable && !cacheSinglePassBypass && useCache && result)
     {
-        cacheMsg = new QDltMsg();
-        *cacheMsg = msg;
         mutexQDlt.lock();
-        if(!cache.insert(index,cacheMsg))
+        const bool admitInsert = shouldAdmitCacheInsertLocked(index);
+        if(admitInsert)
         {
-            // object deleted already by insert function
-            // delete cacheMsg;
+            cacheMsg = new QDltMsg();
+            *cacheMsg = msg;
+            // QCache takes ownership; on failed insert it deletes cacheMsg itself, no cleanup needed here.
+            cache.insert(index,cacheMsg);
         }
         mutexQDlt.unlock();
     }
 
     return result;
+}
+
+bool QDltFile::getMsgNoCache(int index, QDltMsg &msg)
+{
+    QByteArray buffer;
+    return getMsgNoCache(index, msg, buffer);
+}
+
+bool QDltFile::getMsgNoCache(int index, QDltMsg &msg, QByteArray &buffer)
+{
+    const int originalIndex = index;
+    int num = 0;
+
+    if(index < 0)
+    {
+        qDebug() << "getMsg: Index is out of range" << __FILE__ << "line" << __LINE__;
+        return false;
+    }
+
+    // lock before touching files/indexAll, which can mutate concurrently (reload/clear)
+    mutexQDlt.lock();
+
+    for(num = 0; num < files.size(); num++)
+    {
+        if(index < files[num]->indexAll.size())
+            break;
+        else
+            index -= files[num]->indexAll.size();
+    }
+
+    if(num >= files.size())
+    {
+        mutexQDlt.unlock();
+        qDebug() << "getMsg: Index is out of range in" << __FILE__ << "line" << __LINE__;
+        return false;
+    }
+
+    if(false == files[num]->infile.isOpen())
+    {
+        qDebug() << "getMsg: Infile is not open" << files[num]->infile.fileName() << __FILE__ << "line" << __LINE__;
+        mutexQDlt.unlock();
+        return false;
+    }
+
+    QDltFileItem* file = files[num];
+    const QDltFileItem* const_file = file;
+    qint64 positionForIndex = const_file->indexAll[index];
+
+    if(false == file->infile.seek(positionForIndex))
+    {
+        qDebug() << "Seek error on " << positionForIndex << file->infile.fileName() << __FILE__ << __LINE__;
+        mutexQDlt.unlock();
+        return false;
+    }
+
+    qint64 readLength = 0;
+    if(index == (file->indexAll.size()-1))
+    {
+        readLength = file->infile.size() - positionForIndex;
+    }
+    else
+    {
+        readLength = const_file->indexAll[index+1] - positionForIndex;
+    }
+
+    if(readLength < 0)
+    {
+        qDebug() << "Negative read length" << readLength << index << "in" << file->infile.fileName() << __LINE__ << "of" << __FILE__;
+        mutexQDlt.unlock();
+        return false;
+    }
+
+    buffer.resize(static_cast<int>(readLength));
+    const qint64 bytesRead = file->infile.read(buffer.data(), readLength);
+    mutexQDlt.unlock();
+
+    if(bytesRead != readLength)
+    {
+        if(bytesRead < 0)
+            buffer.clear();
+        else
+            buffer.resize(static_cast<int>(bytesRead));
+    }
+
+    if(buffer.isEmpty())
+        return false;
+
+    bool result = msg.setMsg(buffer,true,dltv2Support);
+    if(!result && !dltv2Support)
+        result = msg.setMsg(buffer,true,true);
+    msg.setIndex(originalIndex);
+    return result;
+}
+
+QByteArray QDltFile::getMsg(int index, QFile &reader)
+{
+    if (index < 0)
+        return {};
+
+    QString fileName;
+    qint64 position = 0;
+    qint64 length = 0;
+
+    {
+        QMutexLocker locker(&mutexQDlt);
+        int localIndex = index;
+        int fileIndex = 0;
+        for (; fileIndex < files.size(); ++fileIndex)
+        {
+            if (localIndex < files[fileIndex]->indexAll.size())
+                break;
+            localIndex -= files[fileIndex]->indexAll.size();
+        }
+
+        if (fileIndex >= files.size())
+            return {};
+
+        const QDltFileItem *file = files[fileIndex];
+        if (!file->infile.isOpen())
+            return {};
+
+        position = file->indexAll[localIndex];
+        const qint64 endPosition = (localIndex + 1 < file->indexAll.size())
+            ? file->indexAll[localIndex + 1]
+            : file->infile.size();
+        length = endPosition - position;
+        fileName = file->infile.fileName();
+    }
+
+    if (length < 0)
+        return {};
+
+    if (reader.fileName() != fileName)
+    {
+        if (reader.isOpen())
+            reader.close();
+        reader.setFileName(fileName);
+        if (!reader.open(QIODevice::ReadOnly))
+        {
+            // Ensure reader is left in clean state on error
+            if (reader.isOpen())
+                reader.close();
+            return {};
+        }
+    }
+
+    if (!reader.seek(position))
+        return {};
+
+    return reader.read(length);
+}
+
+QDltMsgBatch QDltFile::getMsgBatch(int index, QFile &reader, qint64 maxBytes) const
+{
+    QDltMsgBatch result;
+    if (index < 0 || maxBytes <= 0)
+        return result;
+
+    QString fileName;
+    qint64 batchStartPos = 0;
+    qint64 batchEndPos = 0;
+    QVector<qint64> offsets; // relative to batchStartPos; last entry is the end sentinel
+
+    {
+        QMutexLocker locker(&mutexQDlt);
+        int localIndex = index;
+        int fileIndex = 0;
+        for (; fileIndex < files.size(); ++fileIndex)
+        {
+            if (localIndex < files[fileIndex]->indexAll.size())
+                break;
+            localIndex -= files[fileIndex]->indexAll.size();
+        }
+
+        if (fileIndex >= files.size())
+            return result;
+
+        const QDltFileItem *file = files[fileIndex];
+        if (!file->infile.isOpen())
+            return result;
+
+        const qint64 fileSize = file->infile.size();
+        batchStartPos = file->indexAll[localIndex];
+        fileName = file->infile.fileName();
+
+        // Walk forward within this one file, accumulating messages until the byte budget is spent (always at least one message).
+        qint64 pos = batchStartPos;
+        int li = localIndex;
+        while (li < file->indexAll.size())
+        {
+            const qint64 endPos = (li + 1 < file->indexAll.size()) ? file->indexAll[li + 1] : fileSize;
+            const qint64 len = endPos - pos;
+            if (len < 0)
+                break;
+
+            if (!offsets.isEmpty() && (pos + len - batchStartPos) > maxBytes)
+                break;
+
+            offsets.push_back(pos - batchStartPos);
+            pos = endPos;
+            ++li;
+
+            if ((pos - batchStartPos) >= maxBytes)
+                break;
+        }
+        offsets.push_back(pos - batchStartPos); // end sentinel
+        batchEndPos = pos;
+    }
+
+    const int count = offsets.size() - 1;
+    if (count <= 0)
+        return result;
+
+    if (reader.fileName() != fileName || !reader.isOpen())
+    {
+        if (reader.isOpen())
+            reader.close();
+        reader.setFileName(fileName);
+        if (!reader.open(QIODevice::ReadOnly))
+        {
+            // Ensure reader is left in clean state on error
+            if (reader.isOpen())
+                reader.close();
+            return result;
+        }
+    }
+
+    if (!reader.seek(batchStartPos))
+        return result;
+
+    result.data = reader.read(batchEndPos - batchStartPos);
+    result.startIndex = index;
+    result.count = count;
+    result.offsets = offsets;
+    return result;
+}
+
+QByteArray QDltFile::sliceMsgFromBatch(const QDltMsgBatch &batch, int index)
+{
+    if (!batch.contains(index))
+        return {};
+
+    const int i = index - batch.startIndex;
+    
+    // Validate that both offset entries exist before indexing; public batches can have invalid count/offsets
+    if (i < 0 || (i + 1) >= batch.offsets.size())
+        return {};
+    
+    const qint64 off = batch.offsets[i];
+    const qint64 len = batch.offsets[i + 1] - off;
+    if (len < 0 || off < 0 || (off + len) > batch.data.size())
+        return {};
+
+    return batch.data.mid(off, len);
+}
+
+bool QDltFile::messageAt(int index, QDltMsg &msg, bool useCache) const
+{
+    if (useCache)
+        return const_cast<QDltFile*>(this)->getMsg(index, msg);
+
+    QByteArray data;
+    return const_cast<QDltFile*>(this)->getMsgNoCache(index, msg, data);
+}
+
+QByteArray QDltFile::messageBytesAt(int index) const
+{
+    return getMsg(index);
 }
 
 QByteArray QDltFile::getMsgFilter(int index) const
@@ -798,6 +1173,7 @@ int QDltFile::getMsgFilterPos(int index) const
 {
     if(filterFlag)
     {
+        QMutexLocker locker(&mutexQDlt);
         /* check if index is in range */
         if(index<0 || index>=indexFilter.size())
         {
@@ -820,6 +1196,11 @@ int QDltFile::getMsgFilterPos(int index) const
     }
 }
 
+int QDltFile::filteredGlobalIndexAt(int index) const
+{
+    return getMsgFilterPos(index);
+}
+
 void QDltFile::clearFilter()
 {
     filterList.clearFilter();
@@ -837,33 +1218,145 @@ void QDltFile::updateSortedFilter()
 
 bool QDltFile::isFilter() const
 {
+    QMutexLocker locker(&mutexQDlt);
     return filterFlag;
 }
 
 void QDltFile::enableFilter(bool state)
 {
+    QMutexLocker locker(&mutexQDlt);
+    if(filterFlag == state)
+        return;
+
     filterFlag = state;
+    bumpSearchSnapshotGenerationLocked();
 }
 
 void QDltFile::enableSortByTime(bool state)
 {
+    QMutexLocker locker(&mutexQDlt);
     sortByTimeFlag = state;
+    if(!manualMarkerIndices.isEmpty())
+        recomputeEffectiveIndexFilterLocked();
 }
 
 void QDltFile::enableSortByTimestamp(bool state)
 {
+    QMutexLocker locker(&mutexQDlt);
     sortByTimestampFlag = state;
+    if(!manualMarkerIndices.isEmpty())
+        recomputeEffectiveIndexFilterLocked();
 }
 
 QVector<qint64> QDltFile::getIndexFilter() const
 {
+    QMutexLocker locker(&mutexQDlt);
     return indexFilter;
+}
+
+QVector<qint64> QDltFile::getIndexFilterTail(int startIndex) const
+{
+    QMutexLocker locker(&mutexQDlt);
+    if (startIndex < 0 || startIndex >= indexFilter.size())
+        return {};
+    return indexFilter.mid(startIndex);
 }
 
 void QDltFile::setIndexFilter(QVector<qint64> _indexFilter)
 {
+    QMutexLocker locker(&mutexQDlt);
     indexFilterBase = std::move(_indexFilter);
-    recomputeEffectiveIndexFilter();
+    recomputeEffectiveIndexFilterLocked();
+}
+
+SearchSnapshot QDltFile::captureSearchSnapshot() const
+{
+    QMutexLocker locker(&mutexQDlt);
+
+    SearchSnapshot snapshot;
+    snapshot.m_generation = searchSnapshotGeneration;
+    snapshot.m_fileNames.reserve(files.size());
+
+    QVector<int> fileBaseIndices;
+    fileBaseIndices.reserve(files.size());
+    QVector<int> fileEndIndices;
+    fileEndIndices.reserve(files.size());
+
+    int runningTotal = 0;
+    for(int fileIndex = 0; fileIndex < files.size(); ++fileIndex)
+    {
+        const QDltFileItem *item = files[fileIndex];
+        snapshot.m_fileNames.append(item->infile.fileName());
+        fileBaseIndices.append(runningTotal);
+        runningTotal += item->indexAll.size();
+        fileEndIndices.append(runningTotal);
+    }
+
+    if(filterFlag)
+    {
+        snapshot.m_rows.reserve(indexFilter.size());
+        for(const qint64 rowIndex : indexFilter)
+        {
+            const int globalIndex = static_cast<int>(rowIndex);
+            const auto endIt = std::upper_bound(fileEndIndices.constBegin(), fileEndIndices.constEnd(), globalIndex);
+            if(endIt == fileEndIndices.constEnd())
+                continue;
+
+            const int fileIndex = static_cast<int>(std::distance(fileEndIndices.constBegin(), endIt));
+            const int localIndex = globalIndex - fileBaseIndices.at(fileIndex);
+            const QVector<qint64> &fileIndexAll = files[fileIndex]->indexAll;
+            if(localIndex < 0 || localIndex >= fileIndexAll.size())
+                continue;
+
+            const qint64 startPos = fileIndexAll.at(localIndex);
+            const qint64 endPos = (localIndex + 1 < fileIndexAll.size())
+                                  ? fileIndexAll.at(localIndex + 1)
+                                  : files[fileIndex]->infile.size();
+            const qint64 byteCount = endPos - startPos;
+            if(byteCount <= 0)
+                continue;
+
+            SearchSnapshotRow row;
+            row.messageIndex = globalIndex;
+            row.fileIndex = fileIndex;
+            row.filePosition = startPos;
+            row.byteCount = byteCount;
+            snapshot.m_rows.append(row);
+        }
+
+        return snapshot;
+    }
+
+    snapshot.m_rows.reserve(runningTotal);
+    for(int fileIndex = 0; fileIndex < files.size(); ++fileIndex)
+    {
+        const QVector<qint64> &fileIndexAll = files[fileIndex]->indexAll;
+        for(int localIndex = 0; localIndex < fileIndexAll.size(); ++localIndex)
+        {
+            const qint64 startPos = fileIndexAll.at(localIndex);
+            const qint64 endPos = (localIndex + 1 < fileIndexAll.size())
+                                  ? fileIndexAll.at(localIndex + 1)
+                                  : files[fileIndex]->infile.size();
+            const qint64 byteCount = endPos - startPos;
+            if(byteCount <= 0)
+                continue;
+
+            SearchSnapshotRow row;
+            row.messageIndex = fileBaseIndices.at(fileIndex) + localIndex;
+            row.fileIndex = fileIndex;
+            row.filePosition = startPos;
+            row.byteCount = byteCount;
+            snapshot.m_rows.append(row);
+        }
+    }
+
+    return snapshot;
+}
+
+bool QDltFile::isSearchSnapshotCurrent(quint64 generation) const
+{
+    QMutexLocker locker(&mutexQDlt);
+    return searchSnapshotGeneration == generation;
 }
 
 QVector<qint64> QDltFile::mergeIndexFilterBaseWithMarkers(const QSet<qint64> &markerSet) const
@@ -875,7 +1368,8 @@ QVector<qint64> QDltFile::mergeIndexFilterBaseWithMarkers(const QSet<qint64> &ma
     if(markerSet.isEmpty())
         return indexFilterBase;
 
-    const qint64 maxIdx = static_cast<qint64>(size());
+    // Called under mutexQDlt via recomputeEffectiveIndexFilterLocked(); use lock-free helpers.
+    const qint64 maxIdx = static_cast<qint64>(sizeLocked());
 
     // Fast membership check: which indices are already present in the base filter output.
     QSet<qint64> present;
@@ -919,7 +1413,7 @@ QVector<qint64> QDltFile::mergeIndexFilterBaseWithMarkers(const QSet<qint64> &ma
 
         if(idx >= 0 && idx < maxIdx && (sortByTime || sortByTimestamp))
         {
-            const QByteArray data = getMsg(static_cast<int>(idx));
+            const QByteArray data = getMsgLocked(static_cast<int>(idx));
             if(!data.isEmpty())
             {
                 QDltMsg msg;
@@ -981,11 +1475,23 @@ QVector<qint64> QDltFile::mergeIndexFilterBaseWithMarkers(const QSet<qint64> &ma
     return merged;
 }
 
-void QDltFile::recomputeEffectiveIndexFilter()
+void QDltFile::recomputeEffectiveIndexFilterLocked()
 {
     indexFilter = mergeIndexFilterBaseWithMarkers(manualMarkerIndices);
+    bumpSearchSnapshotGenerationLocked();
 }
-bool QDltFile::applyRegExString(QDltMsg &msg,QString &text)
+
+void QDltFile::bumpSearchSnapshotGenerationLocked()
+{
+    ++searchSnapshotGeneration;
+}
+
+void QDltFile::recomputeEffectiveIndexFilter()
+{
+    QMutexLocker locker(&mutexQDlt);
+    recomputeEffectiveIndexFilterLocked();
+}
+bool QDltFile::applyRegExString(const QDltMsg &msg,QString &text)
 {
 
     return filterList.applyRegExString(msg,text);
@@ -996,15 +1502,21 @@ bool QDltFile::applyRegExStringMsg(QDltMsg &msg) const
     return filterList.applyRegExStringMsg(msg);
 }
 
+void QDltFile::accumulateMessageSizeLocked(quint32 totalMessageBytes, quint16 dltMessageLength, quint8 htyp)
+{
+    totalStorageSize += alignedStorageSize(totalMessageBytes);
+
+    const int headerSize = calculateHeaderSize(htyp);
+    const int payloadSize = static_cast<int>(dltMessageLength) - headerSize;
+    if (dltMessageLength == 0 || payloadSize < 0)
+        return; // storage size still counted above; message/payload size unknown for a corrupt header
+
+    totalMessageSize += dltMessageLength;
+    totalPayloadSize += static_cast<quint32>(payloadSize);
+}
+
 void QDltFile::calculateTotalSizes()
 {
-    // Structure to hold per-message size info
-    struct QDltMsgSizeInfo {
-        quint32 storageSize;
-        quint32 messageSize;
-        quint32 payloadSize;
-    };
-
     // Get total number of indexed messages
     const int totalMessages = size();
     if (totalMessages == 0) {
@@ -1014,8 +1526,14 @@ void QDltFile::calculateTotalSizes()
         return;
     }
 
-    // Create cache for per-message size info
-    QVector<QDltMsgSizeInfo> msgSizeCache(totalMessages);
+    // Large enough to cover the largest possible storage header (DLTv2: 14 +
+    // up to 255-byte ECU id) plus the DLT protocol header, without reading the
+    // full (potentially large) message payload just to compute size statistics.
+    static const int kMaxPrefixBytes = 512;
+
+    quint64 storageTotal = 0;
+    quint64 messageTotal = 0;
+    quint64 payloadTotal = 0;
 
     // Progress reporting interval for large files
     const int progressInterval = qMax(1, qMin(totalMessages / 20, 10000));
@@ -1026,22 +1544,25 @@ void QDltFile::calculateTotalSizes()
             qDebug() << "Caching sizes:" << percentage << "% (" << msgIndex << "/" << totalMessages << ")";
         }
 
-        QByteArray msgData = getMsg(msgIndex);
-        QDltMsgSizeInfo info = {0, 0, 0};
-        if (msgData.isEmpty() || msgData.size() < 20) {
-            msgSizeCache[msgIndex] = info;
+        quint32 storageSize = 0;
+        QByteArray prefix;
+        if (!messagePrefixAndSizeLocked(msgIndex, kMaxPrefixBytes, storageSize, prefix))
+            continue;
+
+        if (prefix.isEmpty() || prefix.size() < 20) {
+            storageTotal += alignedStorageSize(storageSize);
             continue;
         }
 
         // Parse storage header
-        const char *data = msgData.constData();
-        const int msgDataSize = msgData.size();
+        const char *data = prefix.constData();
+        const int prefixSize = prefix.size();
         const quint8 storageHeaderVersion = static_cast<quint8>(data[3]);
         int storageHeaderSize = 16;
         if (storageHeaderVersion == 2) {
             // DLTv2: storage header size depends on ECU ID length
-            if (msgDataSize < 14) {
-                msgSizeCache[msgIndex] = info;
+            if (prefixSize < 14) {
+                storageTotal += alignedStorageSize(storageSize);
                 continue;
             }
             const quint8 ecuIdLength = static_cast<quint8>(data[13]);
@@ -1049,8 +1570,8 @@ void QDltFile::calculateTotalSizes()
         }
 
         // Validate enough data for DLT header
-        if (msgDataSize < storageHeaderSize + 4) {
-            msgSizeCache[msgIndex] = info;
+        if (prefixSize < storageHeaderSize + 4) {
+            storageTotal += alignedStorageSize(storageSize);
             continue;
         }
 
@@ -1060,10 +1581,10 @@ void QDltFile::calculateTotalSizes()
         const quint16 dltMessageLength = (static_cast<quint8>(dltHeaderData[2]) << 8) |
                                          static_cast<quint8>(dltHeaderData[3]);
 
-        // Validate message length
+        // Validate message length against the message's true total byte size
         if (dltMessageLength == 0 ||
-            dltMessageLength > (msgDataSize - storageHeaderSize)) {
-            msgSizeCache[msgIndex] = info;
+            dltMessageLength > (static_cast<int>(storageSize) - storageHeaderSize)) {
+            storageTotal += alignedStorageSize(storageSize);
             continue;
         }
 
@@ -1071,26 +1592,67 @@ void QDltFile::calculateTotalSizes()
         const int headerSize = calculateHeaderSize(htyp);
         const int payloadSize = dltMessageLength - headerSize;
         if (payloadSize < 0) {
-            msgSizeCache[msgIndex] = info;
+            storageTotal += alignedStorageSize(storageSize);
             continue;
         }
 
-        info.storageSize = alignedStorageSize(msgDataSize);
-        info.messageSize = dltMessageLength;
-        info.payloadSize = payloadSize;
-        msgSizeCache[msgIndex] = info;
+        storageTotal += alignedStorageSize(storageSize);
+        messageTotal += dltMessageLength;
+        payloadTotal += static_cast<quint32>(payloadSize);
     }
     if (totalMessages > 10000) {
         qDebug() << "Size caching completed: processed" << totalMessages << "messages";
     }
 
-    // Accumulate totals from cache
-    totalStorageSize = 0;
-    totalMessageSize = 0;
-    totalPayloadSize = 0;
-    for (int i = 0; i < msgSizeCache.size(); ++i) {
-        totalStorageSize += msgSizeCache[i].storageSize;
-        totalMessageSize += msgSizeCache[i].messageSize;
-        totalPayloadSize += msgSizeCache[i].payloadSize;
+    totalStorageSize = storageTotal;
+    totalMessageSize = messageTotal;
+    totalPayloadSize = payloadTotal;
+}
+
+bool QDltFile::messagePrefixAndSizeLocked(int index, int maxPrefixBytes, quint32 &storageSize, QByteArray &prefix) const
+{
+    storageSize = 0;
+    prefix.clear();
+
+    if (index < 0)
+        return false;
+
+    QMutexLocker locker(&mutexQDlt);
+
+    int num = 0;
+    for (; num < files.size(); num++)
+    {
+        if (index < files[num]->indexAll.size())
+            break;
+        index -= files[num]->indexAll.size();
     }
+
+    if (num >= files.size())
+        return false;
+
+    QDltFileItem *file = files[num];
+    if (!file->infile.isOpen())
+        return false;
+
+    const qint64 positionForIndex = file->indexAll[index];
+    qint64 readLength;
+    if (index == (file->indexAll.size() - 1))
+        readLength = file->infile.size() - positionForIndex;
+    else
+        readLength = file->indexAll[index + 1] - positionForIndex;
+
+    if (readLength < 0)
+        return false;
+
+    if (!file->infile.seek(positionForIndex))
+        return false;
+
+    const qint64 prefixLength = qMin<qint64>(readLength, maxPrefixBytes);
+    prefix.resize(static_cast<int>(prefixLength));
+    const qint64 bytesRead = file->infile.read(prefix.data(), prefixLength);
+    if (bytesRead != prefixLength)
+        prefix.resize(static_cast<int>(qMax<qint64>(bytesRead, 0)));
+
+    storageSize = static_cast<quint32>(readLength);
+    return true;
 }

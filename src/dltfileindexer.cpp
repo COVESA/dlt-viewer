@@ -10,6 +10,10 @@
 #include <QMutexLocker>
 #include <QDir>
 #include <QFileInfo>
+#include <QFile>
+#include <QThreadPool>
+#include <QtConcurrent/QtConcurrent>
+#include <algorithm>
 #include <vector>
 #include <limits>
 
@@ -17,6 +21,25 @@
 
 extern "C" {
     #include "dlt_common.h"
+}
+
+namespace {
+
+bool hasActivePositiveOrNegativeFilters(const QDltFilterList &filterList)
+{
+    for(const QDltFilter *filter : filterList.filters)
+    {
+        if(filter == nullptr)
+            continue;
+        if(!filter->enableFilter)
+            continue;
+        if(filter->isPositive() || filter->isNegative())
+            return true;
+    }
+
+    return false;
+}
+
 }
 
 DltFileIndexerKey::DltFileIndexerKey(time_t time, unsigned int microseconds, int index)
@@ -46,9 +69,11 @@ DltFileIndexer::DltFileIndexer(QObject *parent) :
 
     pluginsEnabled = true;
     filtersEnabled = true;
+    effectiveFilteringEnabled = true;
     multithreaded = true;
     sortByTimeEnabled = false;
     sortByTimestampEnabled = false;
+    parallelFilterIndexingEnabled = true;
 
     maxRun = 0;
     currentRun = 0;
@@ -59,6 +84,8 @@ DltFileIndexer::DltFileIndexer(QObject *parent) :
     filterIndexEnabled = false;
     filterIndexStart = 0;
     filterIndexEnd = 0;
+
+    messageStore.setFile(nullptr);
 }
 
 DltFileIndexer::DltFileIndexer(QDltFile *dltFile, QDltPluginManager *pluginManager, QDltDefaultFilter *defaultFilter, QMainWindow *parent) :
@@ -72,9 +99,11 @@ DltFileIndexer::DltFileIndexer(QDltFile *dltFile, QDltPluginManager *pluginManag
 
     pluginsEnabled = true;
     filtersEnabled = true;
+    effectiveFilteringEnabled = true;
     multithreaded = true;
     sortByTimeEnabled = 0;
     sortByTimestampEnabled = 0;
+    parallelFilterIndexingEnabled = true;
     errors_in_file  = 0;
 
     maxRun = 0;
@@ -86,6 +115,8 @@ DltFileIndexer::DltFileIndexer(QDltFile *dltFile, QDltPluginManager *pluginManag
     filterIndexEnabled = false;
     filterIndexStart = 0;
     filterIndexEnd = 0;
+
+    messageStore.setFile(dltFile);
 }
 
 DltFileIndexer::~DltFileIndexer()
@@ -337,7 +368,8 @@ bool DltFileIndexer::index(int num)
             {
                 progressCounter += 1;
                 emit(progress(percent));
-                if((percent>0) && ((percent%10)==0))
+                // Progress for command line conversions; the GUI shows its own.
+                if((percent>0) && ((percent%10)==0) && QDltOptManager::getInstance()->isCommandlineMode())
                     qDebug() << "CI:" << percent << "%";
             }
 
@@ -382,10 +414,12 @@ bool DltFileIndexer::indexFilter(QStringList filenames)
         return false;
     }
 
-    QSharedPointer<QDltMsg> msg;
+    QDltMsg msg;
+    QByteArray msgBuffer;
     QDltFilterList filterList;
     quint64 ix = 0;
     unsigned int iPercent = 0;
+    const qint64 totalSize = dltFile->size();
 
     // get filter list
     filterList = dltFile->getFilterList();
@@ -400,20 +434,25 @@ bool DltFileIndexer::indexFilter(QStringList filenames)
     if(!filterIndexEnabled)
     {
         start = 0;
-        end = dltFile->size();
+        end = totalSize;
     }
     else
     {
-        if(filterIndexStart<=dltFile->size())
+        if(filterIndexStart<=totalSize)
             start = filterIndexStart;
         else
             start = 0;
-        if(filterIndexEnd<=dltFile->size())
+        if(filterIndexEnd<=totalSize)
             end = filterIndexEnd + 1;
         else
-            end = dltFile->size();
+            end = totalSize;
         if(start>end)
             start=end;
+    }
+
+    if(!sortByTimeEnabled && !sortByTimestampEnabled && end > start)
+    {
+        indexFilterList.reserve(static_cast<qsizetype>(end - start));
     }
 
     // load filter index, if enabled and not an initial loading of file
@@ -427,7 +466,7 @@ bool DltFileIndexer::indexFilter(QStringList filenames)
 
     // check if file is empty
 
-    if(dltFile->size() == 0)
+    if(totalSize == 0)
     {
         // No need to do anything here.
         return true;
@@ -441,83 +480,121 @@ bool DltFileIndexer::indexFilter(QStringList filenames)
     // get silent mode
     bool silentMode = !QDltOptManager::getInstance()->issilentMode();
 
-    //bool hasPlugins = (activeDecoderPlugins.size() + activeViewerPlugins.size()) > 0;
-    //bool hasFilters = filterList.filters.size() > 0;
+    const bool useIndexerThread = false;
 
-    //bool useIndexerThread = hasPlugins || hasFilters;
+    // Parallel filtering runs for modeFilter, and for modeIndexAndFilter only without active viewer plugins (thread-unsafe message ordering).
+    const bool noActiveViewerPlugins = activeViewerPlugins.isEmpty();
+    // Add multithreaded check to parallel-path gate; reloadLogFile(false, false) expects synchronous execution
+    const bool useParallelFilterIndexing = parallelFilterIndexingEnabled && !useIndexerThread &&
+            (mode == modeFilter || (mode == modeIndexAndFilter && noActiveViewerPlugins));
 
-    DltFileIndexerThread indexerThread
-            (
-                this,
-                &filterList,
-                sortByTimeEnabled,
-                sortByTimestampEnabled,
-                &indexFilterList,
-                &indexFilterListSorted,
-                pluginManager,
-                &activeViewerPlugins,
-                silentMode
-            );
-
-    /*if(useIndexerThread)
+    if(useParallelFilterIndexing)
     {
-        indexerThread.start(); // thread starts reading its queue
-    }*/
+        qDebug() << "### Create filter index (parallel)";
+        qDebug() << "Create filter index: Start";
 
-    qDebug() << "### Create filter index";
-    qDebug() << "Create filter index: Start";
+        // Single-pass scan optimization: skip cache bookkeeping during full CFI traversal.
+        if(dltFile)
+            dltFile->setCacheSinglePassBypass(true);
 
-    /* init fileprogress */
-    unsigned int progressCounter = 1;
-    emit progress(0);
+        emit progress(0);
+        const bool finishedWithoutCancel = indexFilterParallel(start, end, filterList, silentMode);
 
-    // Start reading messages
-    for(ix=start;ix<end;ix++)
+        if(dltFile)
+            dltFile->setCacheSinglePassBypass(false);
+
+        if(!finishedWithoutCancel)
+            return false; // cancelled mid-flight
+
+        emit(progress(100));
+        qDebug() << "CFI:" << 100 << "%";
+    }
+    else
     {
-        msg = QSharedPointer<QDltMsg>::create(); // create new instance to be filled by getMsg(), otherwise shared pointer would be empty or pointing to last message
+        DltFileIndexerThread indexerThread
+                (
+                    this,
+                    &filterList,
+                    sortByTimeEnabled,
+                    sortByTimestampEnabled,
+                    &indexFilterList,
+                    &indexFilterListSorted,
+                    pluginManager,
+                    &activeViewerPlugins,
+                    &activeDecoderPlugins,
+                    silentMode
+                );
 
-        if(!dltFile->getMsg(ix, *msg))
-            continue; // Skip broken messages
-
-        /*if(true == useIndexerThread)
+        if(useIndexerThread)
         {
-            indexerThread.enqueueMessage(msg, ix);
-        }
-        else
-        {*/
-            indexerThread.processMessage(msg, ix);
-        //}
-
-        if((end-start)!=0)
-            iPercent = ( (ix-start)*100 )/(end-start);
-        if(iPercent>=progressCounter)
-        {
-            progressCounter += 1;
-            emit progress(iPercent); // every 1%
-            if((iPercent>0) && ((iPercent%10)==0))
-                qDebug() << "CFI:" << iPercent << "%"; // every 10%
+            indexerThread.start(); // thread starts reading its queue
         }
 
-        // stop if requested
-        if(stopFlag)
+        qDebug() << "### Create filter index";
+        qDebug() << "Create filter index: Start";
+
+        /* init fileprogress */
+        unsigned int progressCounter = 1;
+        emit progress(0);
+
+        // Single-pass scan optimization: skip cache bookkeeping during full CFI traversal.
+        if(dltFile)
+            dltFile->setCacheSinglePassBypass(true);
+
+        // Start reading messages
+        for(ix=start;ix<end;ix++)
         {
-            /*if(useIndexerThread)
+            if(!dltFile->getMsgNoCache(ix, msg, msgBuffer))
+                continue; // Skip broken messages
+
+            if(true == useIndexerThread)
             {
-                indexerThread.requestStop();
-                indexerThread.wait();
-            }*/
+                QSharedPointer<QDltMsg> msgShared = QSharedPointer<QDltMsg>::create(msg);
+                indexerThread.enqueueMessage(msgShared, ix);
+            }
+            else
+            {
+                indexerThread.processMessage(msg, ix);
+            }
 
-            return false;
+            if((end-start)!=0)
+                iPercent = ( (ix-start)*100 )/(end-start);
+            if(iPercent>=progressCounter)
+            {
+                progressCounter += 1;
+                emit progress(iPercent); // every 1%
+                if((iPercent>0) && ((iPercent%10)==0))
+                    qDebug() << "CFI:" << iPercent << "%"; // every 10%
+            }
+
+            // stop if requested
+            if(stopFlag)
+            {
+                if(dltFile)
+                    dltFile->setCacheSinglePassBypass(false);
+
+                if(useIndexerThread)
+                {
+                    indexerThread.requestStop();
+                    indexerThread.wait();
+                }
+
+                return false;
+            }
+        }
+
+        if(dltFile)
+            dltFile->setCacheSinglePassBypass(false);
+
+        emit(progress(100));
+        qDebug() << "CFI:" << 100 << "%";
+        // destroy threads
+        if(true == useIndexerThread)
+        {
+            indexerThread.requestStop();
+            indexerThread.wait();
         }
     }
-    emit(progress(100));
-    qDebug() << "CFI:" << 100 << "%";
-    // destroy threads
-    /*if(true == useIndexerThread)
-    {
-        indexerThread.requestStop();
-        indexerThread.wait();
-    }*/
 
     // update performance counter
     //msecsFilterCounter = time.elapsed();
@@ -534,6 +611,146 @@ bool DltFileIndexer::indexFilter(QStringList filenames)
     }
 
     qDebug() << "Create filter index: Finish";
+
+    return true;
+}
+
+namespace {
+
+// One contiguous range of message indices handed to a single worker.
+struct FilterChunk { qint64 begin; qint64 end; };
+
+// Results produced by one worker for its own chunk - never touches another worker's data.
+struct FilterChunkResult
+{
+    QVector<qint64> indexFilterList;
+    QMap<DltFileIndexerKey,qint64> indexFilterListSorted;
+    QMap<QString, int> markerCounts;  // Collect marker counts from parallel workers
+    QList<int> getLogInfoIndices;      // Collect GET_LOG_INFO indices in chunk order
+};
+
+} // namespace
+
+bool DltFileIndexer::indexFilterParallel(quint64 start, quint64 end, QDltFilterList &filterList, bool silentMode)
+{
+    const qint64 rangeStart = static_cast<qint64>(start);
+    const qint64 rangeEnd = static_cast<qint64>(end);
+    const qint64 total = rangeEnd - rangeStart;
+
+    if(total <= 0)
+        return true;
+
+    // Same chunk-sizing formula as searchdialog.cpp's "Find All" (proven parallel precedent).
+    QThreadPool *pool = QThreadPool::globalInstance();
+    const int workerCount = qMax(1, pool->maxThreadCount());
+    const qint64 maxChunkSize = 20000;
+    const qint64 chunkCount = qMax<qint64>(1, qMax(qMin<qint64>(total, workerCount),
+                                                    (total + maxChunkSize - 1) / maxChunkSize));
+    const qint64 chunkSize = qMax<qint64>(1, (total + chunkCount - 1) / chunkCount);
+
+    QVector<FilterChunk> chunks;
+    for(qint64 b = rangeStart; b < rangeEnd; b += chunkSize)
+        chunks.push_back({b, qMin(b + chunkSize, rangeEnd)});
+
+    std::atomic<int> completedChunks{0};
+    std::atomic<bool> cancelled{false};
+    const int nChunks = chunks.size();
+
+    QDltFile *file = dltFile;
+    QDltPluginManager *plugins = pluginManager;
+    DltFileIndexer *self = this;
+    const bool wantSortedByTime = sortByTimeEnabled;
+    const bool wantSortedByTimestamp = sortByTimestampEnabled;
+
+    auto mapChunk = [=, &filterList, &completedChunks, &cancelled](const FilterChunk &chunk) -> FilterChunkResult
+    {
+        FilterChunkResult result;
+        if(!wantSortedByTime && !wantSortedByTimestamp)
+            result.indexFilterList.reserve(static_cast<int>(chunk.end - chunk.begin));
+
+        // Own file handle per worker - QDltFile::getMsgBatch() briefly locks mutexQDlt only to look up offsets, the seek()+read() itself runs outside the lock.
+        QFile workerReader;
+        QDltMsgBatch batch;
+
+        const bool dltv2Support = file->getDLTv2Support();
+
+        for(qint64 ix = chunk.begin; ix < chunk.end; ++ix)
+        {
+            if(self->stopFlag || cancelled.load(std::memory_order_relaxed))
+            {
+                cancelled.store(true, std::memory_order_relaxed);
+                break;
+            }
+
+            // Refill the local batch buffer only when it is empty/exhausted - no extra disk access for messages already covered.
+            if(!batch.contains(static_cast<int>(ix)))
+            {
+                batch = file->getMsgBatch(static_cast<int>(ix), workerReader, DLT_FILE_INDEXER_FILTER_BATCH_BYTES);
+                if(!batch.contains(static_cast<int>(ix)))
+                    continue; // unreadable message, skip (same as the single-threaded path)
+            }
+
+            const QByteArray data = QDltFile::sliceMsgFromBatch(batch, static_cast<int>(ix));
+            if(data.isEmpty())
+                continue; // skip broken messages, same as the single-threaded path
+
+            QDltMsg msg;
+            if(!msg.setMsg(data, true, dltv2Support) && (dltv2Support || !msg.setMsg(data, true, true)))
+                continue;
+            msg.setIndex(static_cast<int>(ix));
+
+            DltFileIndexerThread::processMessageStatic(msg, static_cast<int>(ix), self, &filterList, wantSortedByTime, wantSortedByTimestamp, &result.indexFilterList, &result.indexFilterListSorted, plugins, &self->activeViewerPlugins, &self->activeDecoderPlugins, silentMode);
+        }
+
+        const int done = completedChunks.fetch_add(1, std::memory_order_relaxed) + 1;
+        emit self->progress((done * 99) / qMax(1, nChunks));
+
+        return result;
+    };
+
+    auto reduceResults = [](FilterChunkResult &acc, const FilterChunkResult &chunkResult)
+    {
+        acc.indexFilterList += chunkResult.indexFilterList;
+        for(auto it = chunkResult.indexFilterListSorted.constBegin(); it != chunkResult.indexFilterListSorted.constEnd(); ++it)
+            acc.indexFilterListSorted.insert(it.key(), it.value());
+        // Collect metadata in results and apply before completion
+        for(auto it = chunkResult.markerCounts.constBegin(); it != chunkResult.markerCounts.constEnd(); ++it)
+            acc.markerCounts[it.key()] = acc.markerCounts.value(it.key(), 0) + it.value();
+    };
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    // pool is always QThreadPool::globalInstance(), so omit it: the explicit-pool overload of blockingMappedReduced() is Qt6-only and breaks the Qt5 build.
+    FilterChunkResult merged = QtConcurrent::blockingMappedReduced<FilterChunkResult>(
+                chunks, mapChunk, reduceResults,
+                QtConcurrent::OrderedReduce | QtConcurrent::SequentialReduce);
+#else
+    // Qt5's QtConcurrent::blockingMappedReduced() requires a legacy result_type typedef that a C++ lambda doesn't provide, so chunks run sequentially here instead.
+    FilterChunkResult merged;
+    for(const FilterChunk &chunk : chunks)
+        reduceResults(merged, mapChunk(chunk));
+#endif
+
+    if(cancelled.load(std::memory_order_relaxed))
+        return false;
+
+    // Chunks are contiguous and processed in index order, so a plain concatenation reproduces the single-threaded scan's order for the unsorted case.
+    indexFilterList += merged.indexFilterList;
+    for(auto it = merged.indexFilterListSorted.constBegin(); it != merged.indexFilterListSorted.constEnd(); ++it)
+        indexFilterListSorted.insert(it.key(), it.value());
+
+    // Apply collected metadata from parallel workers before completion
+    if (!merged.markerCounts.isEmpty())
+    {
+        QMutexLocker locker(&markerCountLock);
+        for(auto it = merged.markerCounts.constBegin(); it != merged.markerCounts.constEnd(); ++it)
+            markerCounts[it.key()] = markerCounts.value(it.key(), 0) + it.value();
+    }
+
+    // Sort GET_LOG_INFO indices to restore order, since they were appended in worker arrival order
+    {
+        QMutexLocker locker(&getLogInfoListLock);
+        std::sort(getLogInfoList.begin(), getLogInfoList.end());
+    }
 
     return true;
 }
@@ -557,6 +774,8 @@ void DltFileIndexer::addMarkerCount(const QString &filterName)
 
 void DltFileIndexer::recomputeMarkerCounts(const QDltFilterList &filterList, const QVector<qint64> &indices)
 {
+    markerCountCancelRequested.store(false, std::memory_order_relaxed);
+
     emit markerCountProgressMax(indices.size());
     emit markerCountProgressValue(0);
 
@@ -564,6 +783,11 @@ void DltFileIndexer::recomputeMarkerCounts(const QDltFilterList &filterList, con
     computeMarkerCountsFromIndex(filterList, indices);
 
     emit markerCountProgressValue(indices.size());
+}
+
+void DltFileIndexer::cancelMarkerCount()
+{
+    markerCountCancelRequested.store(true, std::memory_order_relaxed);
 }
 
 void DltFileIndexer::resetMarkerCounts(const QDltFilterList &filterList)
@@ -586,8 +810,15 @@ void DltFileIndexer::computeMarkerCountsFromIndex(const QDltFilterList &filterLi
     const int total = indices.size();
     const int step = qMax(1, total / 200); // throttle UI updates
 
+    // Bypass the cache because each filtered message is accessed only once.
+    if(dltFile)
+        dltFile->setCacheSinglePassBypass(true);
+
     for(int i = 0; i < total; ++i)
     {
+        if(markerCountCancelRequested.load(std::memory_order_relaxed))
+            break;
+
         const qint64 rawIndex = indices[i];
         if(rawIndex < 0 || rawIndex > std::numeric_limits<int>::max())
         {
@@ -609,6 +840,9 @@ void DltFileIndexer::computeMarkerCountsFromIndex(const QDltFilterList &filterLi
         if ((i % step) == 0 || i + 1 == total)
             emit markerCountProgressValue(i + 1);
     }
+
+    if(dltFile)
+        dltFile->setCacheSinglePassBypass(false);
 }
 
 bool DltFileIndexer::indexDefaultFilter()
@@ -733,6 +967,7 @@ bool DltFileIndexer::tryLock()
 
 void DltFileIndexer::appendToGetLogInfoList(int value)
 {
+    QMutexLocker locker(&getLogInfoListLock);
     getLogInfoList.append(value);
 }
 
@@ -750,9 +985,17 @@ void DltFileIndexer::run()
     msecsFilterCounter = 0;
     msecsDefaultFilterCounter = 0;
 
-    // get all active plugins
-    activeViewerPlugins = pluginManager->getViewerPlugins();
-    activeDecoderPlugins = pluginManager->getDecoderPlugins();
+    // get active plugins only when needed for index+filter pass
+    if(mode == modeIndexAndFilter)
+    {
+        activeViewerPlugins = pluginManager->getViewerPlugins();
+        activeDecoderPlugins = pluginManager->getDecoderPlugins();
+    }
+    else
+    {
+        activeViewerPlugins.clear();
+        activeDecoderPlugins.clear();
+    }
 
     // calculate runs
     if(mode == modeIndexAndFilter)
@@ -787,15 +1030,37 @@ void DltFileIndexer::run()
     // indexFilter
     if(mode == modeIndexAndFilter || mode == modeFilter)
     {
-        QStringList filenames;
-        for(int num=0;num<dltFile->getNumberOfFiles();num++)
-            filenames.append(dltFile->getFileName(num));
-        if((mode != modeNone) && !indexFilter(filenames))
+        // Whether a genuine positive/negative filter is active; drives dltFile->enableFilter().
+        effectiveFilteringEnabled = filtersEnabled && hasActivePositiveOrNegativeFilters(dltFile->getFilterList());
+
+        // Always run the full CFI pass when opening a file (modeIndexAndFilter): it also drives
+        // marker/colour computation, ECU/App/Context discovery and viewer-plugin init hooks that
+        // must happen regardless of whether a positive/negative filter is active. For incremental
+        // live re-filters (modeFilter) skip the pass when there's nothing to filter, to keep live
+        // logging smooth.
+        const bool runCfi = (mode == modeIndexAndFilter) || effectiveFilteringEnabled;
+
+        if(runCfi)
         {
-            // error
-            return;
+            QStringList filenames;
+            for(int num=0;num<dltFile->getNumberOfFiles();num++)
+                filenames.append(dltFile->getFileName(num));
+            if((mode != modeNone) && !indexFilter(filenames))
+            {
+                // error
+                emit(runAborted());
+                return;
+            }
         }
-        dltFile->enableFilter(filtersEnabled);
+        else
+        {
+            // No active filtering rules during live re-filter -> avoid full CFI pass.
+            indexFilterList.clear();
+            indexFilterListSorted.clear();
+            getLogInfoList.clear();
+        }
+
+        dltFile->enableFilter(effectiveFilteringEnabled);
         dltFile->setIndexFilter(indexFilterList);
         emit(finishFilter());
     }
@@ -806,6 +1071,7 @@ void DltFileIndexer::run()
         if(false == indexDefaultFilter())
         {
             // error
+            emit(runAborted());
             return;
         }
         emit(finishDefaultFilter());

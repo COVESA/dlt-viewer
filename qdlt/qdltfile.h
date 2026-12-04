@@ -26,6 +26,7 @@
 #include "qdltfilter.h"
 #include "qdltfilterlist.h"
 #include "qdltmsg.h"
+#include "searchsnapshot.h"
 
 #include <QObject>
 #include <QString>
@@ -36,6 +37,8 @@
 #include <QCache>
 #include <QList>
 #include <QSet>
+#include <atomic>
+#include <array>
 
 class QDLT_EXPORT QDltFileItem
 {
@@ -49,6 +52,18 @@ public:
     */
     QVector<qint64> indexAll;
 
+};
+
+//! A batch of raw bytes for several consecutive messages, read in a single seek()+read() call.
+class QDLT_EXPORT QDltMsgBatch
+{
+public:
+    QByteArray data;           //!< raw bytes covering [startIndex, startIndex+count)
+    int startIndex = -1;       //!< global index of the first message in this batch
+    int count = 0;             //!< how many messages this batch covers
+    QVector<qint64> offsets;   //!< offsets[i] = start of message i within data; offsets[count] = data.size()
+
+    bool contains(int index) const { return count > 0 && index >= startIndex && index < startIndex + count; }
 };
 
 //! Access to a DLT log file.
@@ -128,6 +143,20 @@ public:
     */
     bool updateIndex();
 
+    //! Enable or disable the "CI: X %" progress output of createIndex() and updateIndex().
+    /*!
+      Enabled by default. Disable it where indexing runs repeatedly, such as on every
+      update of a live connection, to keep the debug output quiet.
+      \param enabled true to print progress, false to stay silent.
+    */
+    void setProgressOutputEnabled(bool enabled) { progressOutputEnabled = enabled; }
+
+    //! Whether createIndex() and updateIndex() print "CI: X %" progress output.
+    /*!
+      \return true if progress output is enabled.
+    */
+    bool isProgressOutputEnabled() const { return progressOutputEnabled; }
+
     //! Create an internal index of all filtered DLT messages of the currently opened DLT log file.
     /*!
       \return true if the operation was successful, false if an error occurred.
@@ -156,12 +185,40 @@ public:
     */
     bool getMsg(int index,QDltMsg &msg);
 
+    //! Service-oriented alias for loading a decoded message at a global index.
+    bool messageAt(int index, QDltMsg &msg, bool useCache = true) const;
+
+    //! Get one message of the DLT log file without populating the shared message cache.
+    /*! Intended for sequential indexing passes where cache insert overhead is wasted. */
+    bool getMsgNoCache(int index, QDltMsg &msg);
+    bool getMsgNoCache(int index, QDltMsg &msg, QByteArray &buffer);
+
     //! Get one DLT message of the DLT log file selected by index
     /*!
       \param index position of the DLT message in the log file up to the number DLT messages in the file
       \return Byte array containing the complete DLT message.
     */
     QByteArray getMsg(int index) const;
+
+    //! Read one message using a caller-owned file handle.
+    /*! Allows parallel message loads using separate file handles per thread.
+     *  \param index Global message index
+     *  \param reader Caller-owned QFile for I/O. May be opened/closed/seeked by this method.
+     *              Must not be accessed concurrently from other threads.
+     *  \return Byte array containing the complete DLT message, or empty on error
+     *  \warning Thread-unsafe: reader must be thread-local or caller-synchronized.
+     *           Typical usage: each thread maintains its own QFile reader to avoid lock contention.
+     */
+    QByteArray getMsg(int index, QFile &reader);
+
+    //! Read up to maxBytes worth of consecutive messages starting at index, in one seek()+read(); reader must be thread-local, same as getMsg(index, QFile&).
+    QDltMsgBatch getMsgBatch(int index, QFile &reader, qint64 maxBytes) const;
+
+    //! Slice one message's raw bytes out of an already-fetched batch - no disk access.
+    static QByteArray sliceMsgFromBatch(const QDltMsgBatch &batch, int index);
+
+    //! Service-oriented alias for loading serialized message bytes at a global index.
+    QByteArray messageBytesAt(int index) const;
 
     //! Get one DLT message of the filtered DLT log file selected by index
     /*!
@@ -176,6 +233,9 @@ public:
       \return real position in log file, -1 if invalid.
     */
     int getMsgFilterPos(int index) const;
+
+    //! Service-oriented alias for resolving a filtered row to the global message index.
+    int filteredGlobalIndexAt(int index) const;
 
     //! Delete all filters and markers.
     /*!
@@ -284,9 +344,15 @@ public:
      **/
     QVector<qint64> getIndexFilter() const;
 
-    //! Get Index of all DLT messages matching filter by const reference.
-    /*! Avoids copying large vectors; reference stays valid until the filter index is recomputed. */
-    const QVector<qint64>& getIndexFilterRef() const { return indexFilter; }
+    //! Get the matching filter entries starting at the requested index.
+    /*! The returned vector contains only the requested tail and is copied under lock. */
+    QVector<qint64> getIndexFilterTail(int startIndex) const;
+
+    //! Capture a stable copy of the currently searchable rows.
+    SearchSnapshot captureSearchSnapshot() const;
+
+    //! Check whether a snapshot generation still matches current searchable rows.
+    bool isSearchSnapshotCurrent(quint64 generation) const;
 
     //! Set Index of all DLT messages matching filter
     /*!
@@ -299,6 +365,18 @@ public:
      * \param cost Cache size
      **/
     void setCacheSize(qsizetype cost);
+
+    //! Resets cache access pattern detection for new bulk scan operations.
+    /*! Call this before starting a new scan (e.g., filter marker counting) to prevent
+     *  incorrect cache bypass logic when accessing scattered indices in sequential loop. **/
+    void resetCacheAccessPattern();
+
+    //! Enable or disable single-pass bypass mode.
+    /*! When enabled, all cache reads and writes are suppressed. Use this around
+     *  single-pass scatter iterations (e.g. filter marker counting) where every
+     *  message is accessed exactly once and cache would only add alloc/evict overhead.
+     *  Restore to false after the operation. **/
+    void setCacheSinglePassBypass(bool enabled);
 
     //! Sets DLTv2 support
     /*!
@@ -315,7 +393,7 @@ public:
     //! Apply RegEx Replace to the string, if any active in the filters
     /*!
     */
-    bool applyRegExString(QDltMsg &msg,QString &text);
+    bool applyRegExString(const QDltMsg &msg,QString &text);
 
     //! Apply RegEx Replace to the arguments of a message, if any active in the filters
     /*!
@@ -355,7 +433,31 @@ public:
 
 private:
     // Calculates total storage, message, and payload sizes for all indexed DLT messages.
+    // Fallback only: updateIndex() accumulates these sizes inline as it scans; this is
+    // used when getTotalStorageSize()/etc. are called before any scan has populated them.
     void calculateTotalSizes();
+    // Accumulates totalStorageSize/totalMessageSize/totalPayloadSize for one newly-indexed
+    // message, using values already known to updateIndex()'s scan (no extra I/O).
+    void accumulateMessageSizeLocked(quint32 totalMessageBytes, quint16 dltMessageLength, quint8 htyp);
+    void recomputeEffectiveIndexFilterLocked();
+    void bumpSearchSnapshotGenerationLocked();
+    // Lock-free counterparts of size()/getMsg(int) for callers that already hold mutexQDlt
+    // (e.g. mergeIndexFilterBaseWithMarkers, invoked from the *Locked recompute path).
+    int sizeLocked() const;
+    QByteArray getMsgLocked(int index) const;
+
+    // Reads only a bounded prefix of the message at `index` (enough to cover the
+    // storage + DLT protocol headers) instead of the full message body, and
+    // reports the message's true total byte size via `storageSize`. Used by
+    // calculateTotalSizes() to avoid copying full (potentially large) message
+    // payloads just to compute size statistics.
+    bool messagePrefixAndSizeLocked(int index, int maxPrefixBytes, quint32 &storageSize, QByteArray &prefix) const;
+
+    // Returns true when cache lookup/insert should be used for this access pattern.
+    bool shouldUseMessageCache(int index) const;
+
+    // Returns true when this index has been seen recently and is worth admitting to cache.
+    bool shouldAdmitCacheInsertLocked(int index) const;
 
     //! Mutex to lock critical path for infile
     mutable QMutex mutexQDlt;
@@ -375,6 +477,8 @@ private:
     //! Manually marked message indices to always include in filtered view.
     QSet<qint64> manualMarkerIndices;
 
+    quint64 searchSnapshotGeneration{1};
+
     QVector<qint64> mergeIndexFilterBaseWithMarkers(const QSet<qint64> &markerSet) const;
     void recomputeEffectiveIndexFilter();
 
@@ -387,6 +491,9 @@ private:
       false filtering is disabled.
     */
     bool filterFlag;
+
+    //! Print "CI: X %" progress while indexing, see setProgressOutputEnabled().
+    bool progressOutputEnabled{true};
 
     //! Enabling sortByTime.
     /*!
@@ -402,8 +509,25 @@ private:
     */
     bool sortByTimestampFlag;
 
-    QCache<int,QDltMsg> cache;
-    bool cacheEnable;
+    mutable QCache<int,QDltMsg> cache;
+    // Atomic: read without holding mutexQDlt on the getMsg() hot path.
+    std::atomic<bool> cacheEnable{false};
+
+    // When true, all cache reads and writes are skipped entirely.
+    // Use for single-pass scatter workloads where cache provides no benefit
+    // but adds allocation and eviction overhead (e.g. filter marker counting).
+    // Atomic: read without holding mutexQDlt on the getMsg() hot path.
+    std::atomic<bool> cacheSinglePassBypass{false};
+
+    // Sequential scan detection to avoid cache churn on one-pass bulk workloads.
+    mutable int lastRequestedMsgIndex = -1;
+    mutable int sequentialAccessStreak = 0;
+    mutable bool sequentialScanMode = false;
+
+    // Recent access window used as cache admission policy to avoid one-off insert churn.
+    static constexpr int kRecentAccessWindow = 64;
+    mutable std::array<int, kRecentAccessWindow> recentRequestedIndices{};
+    mutable int recentRequestedWritePos = 0;
 
     // Size calculation variables
     quint64 totalStorageSize = 0;

@@ -103,7 +103,7 @@ public:
       \param msg The message to be checked
       \return true if message will be displayed, false if message will be filtered out
     */
-    bool checkFilter(QDltMsg &msg);
+    bool checkFilter(QDltMsg &msg) const;
 
     //! Save the filter.
     /*!
@@ -125,9 +125,7 @@ public:
     */
     QString getFilename() const { return filename; }
 
-    //! Return the error text of the last failed LoadFilter call, empty on success.
-    /*!
-    */
+    //! Return the last filter loading error, if any.
     QString getLastLoadError() const { return lastLoadError; }
 
     //! Update the presorted list for performance improvement.
@@ -138,12 +136,18 @@ public:
     //! Apply RegEx Replace to the string, if any active in the filters.
     /*!
     */
-    bool applyRegExString(QDltMsg &msg,QString &text);
+    bool applyRegExString(const QDltMsg &msg,QString &text);
 
     //! Apply RegEx Replace to the argumnets of a message, if any active in the filters.
     /*!
     */
     bool applyRegExStringMsg(QDltMsg &msg) const;
+
+    //! True if any enabled filter matches on decoded header/payload text (toStringHeader()/toStringPayload()).
+    /*!
+      Used to decide whether skipping decoder-plugin invocation before filtering is safe.
+    */
+    bool needsDecodedText() const;
 
 protected:
 private:
@@ -151,8 +155,8 @@ private:
     //! The filename of the filter list including complete path.
     QString filename;
 
-    //! Error text of the last failed LoadFilter call.
-    QString lastLoadError;
+  //! The last filter loading error, if any.
+  QString lastLoadError;
 
     //! List of mfilters.
     QList<QDltFilter*> mfilters;

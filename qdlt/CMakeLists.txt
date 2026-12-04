@@ -56,6 +56,8 @@ add_library(qdlt SHARED
     qdltpluginmanager.cpp
     qdltplugin.h
     qdltplugin.cpp
+    searchsnapshot.h
+    searchsnapshot.cpp
     qdltsegmentedmsg.h
     qdltsegmentedmsg.cpp
     qdltoptmanager.h
@@ -79,6 +81,14 @@ add_library(qdlt SHARED
     qdlt.h
     qdltmsgwrapper.h
     qdltmsgwrapper.cpp
+    messagestore.h
+    messagestore.cpp
+    indexservice.h
+    indexservice.cpp
+    qdltfileprojection.h
+    qdltfileprojection.cpp
+    decodecacheservice.h
+    decodecacheservice.cpp
 )
 
 target_compile_definitions(qdlt PRIVATE
@@ -118,18 +128,6 @@ install(TARGETS qdlt
 
 # Install QDLT SDK
 
-if(WIN32)
-    set(DLT_ADDITIONAL_FILES_INSTALLATION_PATH "${DLT_EXECUTABLE_INSTALLATION_PATH}")
-else()
-    if(NOT DLT_ADDITIONAL_FILES_INSTALLATION_PATH)
-        # Default to current directory for non-Windows systems
-        # This is where additional files will be installed
-        # e.g., documentation, examples, etc.
-        # It can be overridden by the user via CMake options
-        set(DLT_ADDITIONAL_FILES_INSTALLATION_PATH ".")
-    endif()
-endif()
-
 if(DLT_INSTALL_SDK)
     install(TARGETS qdlt
         DESTINATION "${DLT_ADDITIONAL_FILES_INSTALLATION_PATH}/sdk/lib"
@@ -154,7 +152,7 @@ if(DLT_INSTALL_SDK)
 endif()
 
 install(DIRECTORY "."
-    DESTINATION "${DLT_ADDITIONAL_FILES_INSTALLATION_PATH}/include/qdlt"
+    DESTINATION "${DLT_INCLUDE_INSTALLATION_PATH}"
     COMPONENT qdlt_sdk
     FILES_MATCHING PATTERN "*.h"
     PATTERN "tests" EXCLUDE

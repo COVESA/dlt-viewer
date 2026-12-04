@@ -23,6 +23,7 @@
 #include <stdlib.h>
 
 #include <QtDebug>
+#include <QDir>
 #include <QCryptographicHash>
 
 #include "qdltfilterlist.h"
@@ -94,7 +95,6 @@ void QDltFilterList::addFilter(QDltFilter *_filter)
 QColor QDltFilterList::checkMarker(const QDltMsg &msg)
 {
     QDltFilter *filter;
-    QColor color;
 
     for(int numfilter=0;numfilter<mfilters.size();numfilter++)
     {
@@ -102,17 +102,16 @@ QColor QDltFilterList::checkMarker(const QDltMsg &msg)
 
         if(filter->match(msg))
         {
-            color = filter->filterColour;
-            break;
+            return filter->filterColour;
         }
     }
-    return color;
+
+    return QColor();
 }
 #else
 QString QDltFilterList::checkMarker(const QDltMsg &msg)
 {
     QDltFilter *filter;
-    QString color=""; // invalid colour
 
     for(int numfilter=0;numfilter<mfilters.size();numfilter++)
     {
@@ -120,21 +119,22 @@ QString QDltFilterList::checkMarker(const QDltMsg &msg)
 
         if(filter->match(msg))
         {
-            color = filter->filterColour;
-            break;
+            return filter->filterColour;
         }
     }
-    return color;
+
+    return QString("");
 }
 
 #endif
 
 const QDltFilter* QDltFilterList::matchMarkerFilter(const QDltMsg &msg) const
 {
+    QDltFilterMatchCache cache;
     for(int numfilter=0;numfilter<mfilters.size();numfilter++)
     {
         QDltFilter *filter = mfilters[numfilter];
-        if(filter->match(msg))
+        if(filter->match(msg, cache))
         {
             return filter;
         }
@@ -143,7 +143,7 @@ const QDltFilter* QDltFilterList::matchMarkerFilter(const QDltMsg &msg) const
     return nullptr;
 }
 
-bool QDltFilterList::applyRegExString(QDltMsg &msg,QString &text)
+bool QDltFilterList::applyRegExString(const QDltMsg &msg,QString &text)
 {
     QDltFilter *filter;
     bool result = false;
@@ -192,9 +192,23 @@ bool QDltFilterList::applyRegExStringMsg(QDltMsg &msg) const
     return result;
 }
 
-bool QDltFilterList::checkFilter(QDltMsg &msg)
+bool QDltFilterList::needsDecodedText() const
+{
+    for(int numfilter = 0; numfilter < filters.size(); numfilter++)
+    {
+        const QDltFilter *filter = filters[numfilter];
+        if(filter->enableFilter && (filter->enableHeader || filter->enablePayload))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool QDltFilterList::checkFilter(QDltMsg &msg) const
 {
     QDltFilter *filter;
+    QDltFilterMatchCache cache;
     bool found = false;
     bool filterActivated = false;
 
@@ -213,7 +227,7 @@ bool QDltFilterList::checkFilter(QDltMsg &msg)
     for(int numfilter=0;numfilter<pfilters.size();numfilter++)
     {
         filter = pfilters[numfilter];
-        found = filter->match(msg);
+        found = filter->match(msg, cache);
         if (found)
           break;
     }
@@ -227,7 +241,7 @@ bool QDltFilterList::checkFilter(QDltMsg &msg)
         for(int numfilter=0;numfilter<nfilters.size();numfilter++)
         {
             filter = nfilters[numfilter];
-            if (filter->match(msg))
+            if (filter->match(msg, cache))
             {
                 // a negative filter has matched -> found = false
                 found = false;
@@ -304,24 +318,19 @@ QByteArray QDltFilterList::createMD5()
 }
 
 bool QDltFilterList::LoadFilter(QString _filename, bool replace){
-    bool retVal = true;
+    QFile file(_filename);
 
     lastLoadError.clear();
-
-    QFile file(_filename);
 
     if (!file.open(QFile::ReadOnly | QFile::Text))
     {
         lastLoadError = file.errorString();
+
         return false;
     }
 
-    filename = _filename; // filename is a private member
-
     QDltFilter filter;
-
-    if(replace)
-        filters.clear();
+    QList<QDltFilter*> loadedFilters;
 
     QXmlStreamReader xml(&file);
     while (!xml.atEnd()) {
@@ -342,24 +351,45 @@ bool QDltFilterList::LoadFilter(QString _filename, bool replace){
               {
                     QDltFilter *filter_new = new QDltFilter();
                     *filter_new = filter;
-                    filters.append(filter_new);
+                    loadedFilters.append(filter_new);
               }
 
           }
     }
     if (xml.hasError())
     {
-     qDebug() << "Error in processing filter file" << filename << xml.errorString();
-     lastLoadError = QString("%1 (line %2, column %3)").arg(xml.errorString()).arg(xml.lineNumber()).arg(xml.columnNumber());
-     retVal = false;
+     lastLoadError = QString("%1 (line %2, column %3)")
+         .arg(xml.errorString())
+         .arg(xml.lineNumber())
+         .arg(xml.columnNumber());
+
+     qDebug() << "Error in processing filter file" << _filename << xml.errorString();
+
+     for (int numfilter = 0; numfilter < loadedFilters.size(); ++numfilter)
+     {
+         delete loadedFilters[numfilter];
+     }
+
+     file.close();
+     return false;
     }
 
     file.close();
 
+    if(replace)
+        clearFilter();
+
+    for (int numfilter = 0; numfilter < loadedFilters.size(); ++numfilter)
+    {
+        filters.append(loadedFilters[numfilter]);
+    }
+
+    filename = _filename; // filename is a private member
+
     /* update sorted filter list immediately after loading new filter */
     updateSortedFilter();
 
-    return retVal;
+    return true;
 }
 
 void QDltFilterList::updateSortedFilter()
