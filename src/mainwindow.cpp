@@ -8455,7 +8455,8 @@ void MainWindow::on_filterWidget_itemClicked(QTreeWidgetItem *item, int column)
         {
             FilterItem *tmp = (FilterItem*)item;
             tmp->filter.enableFilter = (tmp->checkState(column) == Qt::Checked);
-        } active filter list or repaint the table here.
+        }
+        /* Do not touch qfile's active filter list or repaint the table here.
          * Toggling the checkbox must only be a pending change - it must not
          * take effect (e.g. remove marker colours) until the user explicitly
          * clicks "Apply Configuration", which re-runs the CFI. */
