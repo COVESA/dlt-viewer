@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <QMimeData>
 #include <QTreeView>
+#include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QProgressDialog>
 #include <QTemporaryFile>
@@ -38,6 +39,7 @@
 #include <QHash>
 #include <QLabel>
 #include <QInputDialog>
+#include <QKeySequenceEdit>
 #include <QByteArray>
 #include <QSet>
 #include <QSysInfo>
@@ -372,6 +374,28 @@ void MainWindow::initState()
     connect(nextMarkedShortcut, &QShortcut::activated, this, &MainWindow::goto_next_marked_line);
     prevMarkedShortcut = new QShortcut(QKeySequence(settings->value("shortcuts/prevmarked","F5").toString()), this);
     connect(prevMarkedShortcut, &QShortcut::activated, this, &MainWindow::goto_prev_marked_line);
+
+    const QList<QPair<QString, QAction *>> configurableActions = {
+        {"shortcuts/new", ui->action_menuFile_New},
+        {"shortcuts/open", ui->action_menuFile_Open},
+        {"shortcuts/saveas", ui->action_menuFile_SaveAs},
+        {"shortcuts/clear", ui->action_menuFile_Clear},
+        {"shortcuts/importdlt", ui->action_menuFile_Import_DLT_Stream},
+        {"shortcuts/importdltserial", ui->action_menuFile_Import_DLT_Stream_with_Serial_Header},
+        {"shortcuts/find", ui->action_menuSearch_Find},
+        {"shortcuts/jumpto", ui->actionJump_To},
+        {"shortcuts/newproject", ui->action_menuProject_New},
+        {"shortcuts/openproject", ui->action_menuProject_Open},
+        {"shortcuts/saveproject", ui->action_menuProject_Save},
+        {"shortcuts/expandallecus", ui->action_menuConfig_Expand_All_ECUs},
+        {"shortcuts/collapseallecus", ui->action_menuConfig_Collapse_All_ECUs},
+        {"shortcuts/info", ui->action_menuHelp_Info},
+        {"shortcuts/quit", ui->action_menuFile_Quit}
+    };
+    for (const auto &entry : configurableActions) {
+        const QString defaultSequence = entry.second->shortcut().toString(QKeySequence::PortableText);
+        entry.second->setShortcut(QKeySequence(settings->value(entry.first, defaultSequence).toString()));
+    }
 
     /* Settings */
     settingsDlg = new SettingsDialog(&qfile,this);
@@ -6195,55 +6219,68 @@ void MainWindow::on_actionShortcuts_List_triggered(){
     headerFeature->setFont(headerFont);
     model->setHorizontalHeaderItem(1, headerFeature);
 
-    // Define shortcut variables
-    const QString shortcutNew = "Ctrl + N";
-    const QString shortcutOpen = "Ctrl + O";
-    const QString shortcutSave = "Ctrl + S";
-    const QString shortcutClear = "Ctrl + E";
-    const QString shortcutimportDLT = "Ctrl + I";
-    const QString shortcutimportSerialHeader = "Ctrl + J";
-    const QString shortcutFind = "Ctrl + F";
-    const QString shortcutJumpTo = "Ctrl + G";
-    const QString shortcutNewProject = "Ctrl + Shift + G";
-    const QString shortcutOpenProject = "Ctrl + Shift + O";
-    const QString shortcutSaveProject = "Ctrl + Shift + S";
-    const QString shortcutExpandAllECU = "Ctrl++";
-    const QString shortcutCollapseAllECU = "Ctrl+";
-    const QString shortcutCopyPayload = settings->value("shortcuts/copypayload","Ctrl+P").toString();
-    const QString shortcutMark = settings->value("shortcuts/mark","Ctrl+M").toString();
-    const QString shortcutNextMark = settings->value("shortcuts/nextmarked","F4").toString();
-    const QString shortcutPrevMark = settings->value("shortcuts/prevmarked","F5").toString();
-    const QString shortcutInfo = "F1";
-    const QString shortcutQuit = "Ctrl + Q";
+    QHash<QString, QAction *> actionsBySettingKey;
+    actionsBySettingKey.insert("shortcuts/new", ui->action_menuFile_New);
+    actionsBySettingKey.insert("shortcuts/open", ui->action_menuFile_Open);
+    actionsBySettingKey.insert("shortcuts/saveas", ui->action_menuFile_SaveAs);
+    actionsBySettingKey.insert("shortcuts/clear", ui->action_menuFile_Clear);
+    actionsBySettingKey.insert("shortcuts/importdlt", ui->action_menuFile_Import_DLT_Stream);
+    actionsBySettingKey.insert("shortcuts/importdltserial", ui->action_menuFile_Import_DLT_Stream_with_Serial_Header);
+    actionsBySettingKey.insert("shortcuts/find", ui->action_menuSearch_Find);
+    actionsBySettingKey.insert("shortcuts/jumpto", ui->actionJump_To);
+    actionsBySettingKey.insert("shortcuts/newproject", ui->action_menuProject_New);
+    actionsBySettingKey.insert("shortcuts/openproject", ui->action_menuProject_Open);
+    actionsBySettingKey.insert("shortcuts/saveproject", ui->action_menuProject_Save);
+    actionsBySettingKey.insert("shortcuts/expandallecus", ui->action_menuConfig_Expand_All_ECUs);
+    actionsBySettingKey.insert("shortcuts/collapseallecus", ui->action_menuConfig_Collapse_All_ECUs);
+    actionsBySettingKey.insert("shortcuts/info", ui->action_menuHelp_Info);
+    actionsBySettingKey.insert("shortcuts/quit", ui->action_menuFile_Quit);
 
-    // Store shortcuts dynamically using a list of pairs
+    QHash<QString, QShortcut *> shortcutsBySettingKey;
+    shortcutsBySettingKey.insert("shortcuts/copypayload", copyPayloadShortcut);
+    shortcutsBySettingKey.insert("shortcuts/mark", markShortcut);
+    shortcutsBySettingKey.insert("shortcuts/searchnext", m_shortcut_searchnext);
+    shortcutsBySettingKey.insert("shortcuts/searchprev", m_shortcut_searchprev);
+    shortcutsBySettingKey.insert("shortcuts/nextmarked", nextMarkedShortcut);
+    shortcutsBySettingKey.insert("shortcuts/prevmarked", prevMarkedShortcut);
+
+    // Store all shortcuts shown in the list with their persistent settings keys.
     QList<QPair<QString, QString>> shortcutsList = {
-
-        {"New", shortcutNew},
-        {"Open", shortcutOpen},
-        {"Save As", shortcutSave},
-        {"Clear", shortcutClear},
-        {"Import DLT Stream", shortcutimportDLT},
-        {"Import DLT Stream with serial header", shortcutimportSerialHeader},
-        {"Find", shortcutFind},
-        {"Jump To", shortcutJumpTo},
-        {"New Project", shortcutNewProject},
-        {"Open Project", shortcutOpenProject},
-        {"Save Project", shortcutSaveProject},
-        {"Expand All ECU", shortcutExpandAllECU},
-        {"Collapse All ECU", shortcutCollapseAllECU},
-        {"Copy Payload", shortcutCopyPayload},
-        {"Mark/Unmark line(s)", shortcutMark},
-        {"Next marked line", shortcutNextMark},
-        {"Previous marked line", shortcutPrevMark},
-        {"Info", shortcutInfo},
-        {"Quit", shortcutQuit},
+        {"New", "shortcuts/new"},
+        {"Open", "shortcuts/open"},
+        {"Save As", "shortcuts/saveas"},
+        {"Clear", "shortcuts/clear"},
+        {"Import DLT Stream", "shortcuts/importdlt"},
+        {"Import DLT Stream with serial header", "shortcuts/importdltserial"},
+        {"Find", "shortcuts/find"},
+        {"Jump To", "shortcuts/jumpto"},
+        {"New Project", "shortcuts/newproject"},
+        {"Open Project", "shortcuts/openproject"},
+        {"Save Project", "shortcuts/saveproject"},
+        {"Expand All ECU", "shortcuts/expandallecus"},
+        {"Collapse All ECU", "shortcuts/collapseallecus"},
+        {"Copy Payload", "shortcuts/copypayload"},
+        {"Mark/Unmark line(s)", "shortcuts/mark"},
+        {"Find Next", "shortcuts/searchnext"},
+        {"Find Previous", "shortcuts/searchprev"},
+        {"Next marked line", "shortcuts/nextmarked"},
+        {"Previous marked line", "shortcuts/prevmarked"},
+        {"Info", "shortcuts/info"},
+        {"Quit", "shortcuts/quit"}
     };
 
     for (int i = 0; i < shortcutsList.size(); ++i) {
+        const QString settingKey = shortcutsList[i].second;
+        const QAction *action = actionsBySettingKey.value(settingKey, nullptr);
+        const QShortcut *shortcut = shortcutsBySettingKey.value(settingKey, nullptr);
+        const QKeySequence keySequence = action
+            ? action->shortcut()
+            : shortcut->key();
+
         model->insertRow(i);
         model->setData(model->index(i, 0), shortcutsList[i].first);
-        model->setData(model->index(i, 1), shortcutsList[i].second);
+        model->setData(model->index(i, 1), keySequence.toString(QKeySequence::PortableText));
+        model->setData(model->index(i, 1), settingKey, Qt::UserRole);
 
         // Make the items non-editable
         for (int j = 0; j < 2; ++j) {
@@ -6263,9 +6300,93 @@ void MainWindow::on_actionShortcuts_List_triggered(){
     }
 
     table->setModel(model);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     QVBoxLayout *layout = new QVBoxLayout(shortcutDialog);
     layout->addWidget(table);
+
+    QPushButton *editShortcutButton = new QPushButton("Edit Selected Shortcut", shortcutDialog);
+    editShortcutButton->setEnabled(false);
+    layout->addWidget(editShortcutButton, 0, Qt::AlignRight);
+
+    connect(table->selectionModel(), &QItemSelectionModel::currentRowChanged,
+            editShortcutButton, [editShortcutButton, model](const QModelIndex &current, const QModelIndex &) {
+        const QModelIndex shortcutIndex = current.isValid() ? model->index(current.row(), 1) : QModelIndex();
+        editShortcutButton->setEnabled(
+            shortcutIndex.isValid() && !shortcutIndex.data(Qt::UserRole).toString().isEmpty());
+    });
+
+    connect(editShortcutButton, &QPushButton::clicked, shortcutDialog,
+            [this, shortcutDialog, table, model, actionsBySettingKey, shortcutsBySettingKey]() {
+        const QModelIndex currentIndex = table->currentIndex();
+        if (!currentIndex.isValid()) {
+            return;
+        }
+
+        const QModelIndex shortcutIndex = model->index(currentIndex.row(), 1);
+        const QString settingKey = shortcutIndex.data(Qt::UserRole).toString();
+        QAction *action = actionsBySettingKey.value(settingKey, nullptr);
+        QShortcut *shortcut = shortcutsBySettingKey.value(settingKey, nullptr);
+        if (!action && !shortcut) {
+            return;
+        }
+
+        QDialog editDialog(shortcutDialog);
+        editDialog.setWindowTitle("Edit Shortcut");
+
+        QVBoxLayout *editLayout = new QVBoxLayout(&editDialog);
+        const QKeySequence currentSequence = action ? action->shortcut() : shortcut->key();
+        QKeySequenceEdit *keySequenceEdit = new QKeySequenceEdit(currentSequence, &editDialog);
+        editLayout->addWidget(keySequenceEdit);
+
+        QDialogButtonBox *buttonBox = new QDialogButtonBox(
+            QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &editDialog);
+        connect(buttonBox, &QDialogButtonBox::accepted, &editDialog, [&]() {
+            const QKeySequence candidateSequence = keySequenceEdit->keySequence();
+            if (!candidateSequence.isEmpty()) {
+                for (int row = 0; row < model->rowCount(); ++row) {
+                    const QModelIndex otherShortcutIndex = model->index(row, 1);
+                    const QString otherSettingKey = otherShortcutIndex.data(Qt::UserRole).toString();
+                    if (otherSettingKey.isEmpty() || otherSettingKey == settingKey) {
+                        continue;
+                    }
+
+                    QAction *otherShortcutAction = actionsBySettingKey.value(otherSettingKey, nullptr);
+                    QShortcut *otherShortcut = shortcutsBySettingKey.value(otherSettingKey, nullptr);
+                    const QKeySequence otherSequence = otherShortcutAction
+                        ? otherShortcutAction->shortcut()
+                        : otherShortcut->key();
+                    if (otherSequence == candidateSequence) {
+                        const QString otherActionName = model->index(row, 0).data().toString();
+                        QMessageBox::warning(
+                            &editDialog,
+                            "Shortcut Conflict",
+                            QString("This shortcut is already assigned to %1.").arg(otherActionName));
+                        return;
+                    }
+                }
+            }
+
+            editDialog.accept();
+        });
+        connect(buttonBox, &QDialogButtonBox::rejected, &editDialog, &QDialog::reject);
+        editLayout->addWidget(buttonBox);
+
+        if (editDialog.exec() != QDialog::Accepted) {
+            return;
+        }
+
+        const QKeySequence keySequence = keySequenceEdit->keySequence();
+        const QString keySequenceText = keySequence.toString(QKeySequence::PortableText);
+        settings->setValue(settingKey, keySequenceText);
+        if (action) {
+            action->setShortcut(keySequence);
+        } else {
+            shortcut->setKey(keySequence);
+        }
+        model->setData(shortcutIndex, keySequenceText);
+    });
 
     shortcutDialog->setLayout(layout);
     shortcutDialog->exec();
