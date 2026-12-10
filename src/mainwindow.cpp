@@ -6345,26 +6345,41 @@ void MainWindow::on_actionShortcuts_List_triggered(){
         connect(buttonBox, &QDialogButtonBox::accepted, &editDialog, [&]() {
             const QKeySequence candidateSequence = keySequenceEdit->keySequence();
             if (!candidateSequence.isEmpty()) {
-                for (int row = 0; row < model->rowCount(); ++row) {
-                    const QModelIndex otherShortcutIndex = model->index(row, 1);
-                    const QString otherSettingKey = otherShortcutIndex.data(Qt::UserRole).toString();
-                    if (otherSettingKey.isEmpty() || otherSettingKey == settingKey) {
+                QString conflictingActionName;
+                const QList<QAction *> actions = findChildren<QAction *>();
+                for (QAction *otherAction : actions) {
+                    if (otherAction == action || !otherAction->shortcuts().contains(candidateSequence)) {
                         continue;
                     }
 
-                    QAction *otherShortcutAction = actionsBySettingKey.value(otherSettingKey, nullptr);
-                    QShortcut *otherShortcut = shortcutsBySettingKey.value(otherSettingKey, nullptr);
-                    const QKeySequence otherSequence = otherShortcutAction
-                        ? otherShortcutAction->shortcut()
-                        : otherShortcut->key();
-                    if (otherSequence == candidateSequence) {
-                        const QString otherActionName = model->index(row, 0).data().toString();
-                        QMessageBox::warning(
-                            &editDialog,
-                            "Shortcut Conflict",
-                            QString("This shortcut is already assigned to %1.").arg(otherActionName));
-                        return;
+                    conflictingActionName = otherAction->text().remove('&');
+                    if (conflictingActionName.isEmpty()) {
+                        conflictingActionName = otherAction->objectName();
                     }
+                    break;
+                }
+
+                if (conflictingActionName.isEmpty()) {
+                    const QList<QShortcut *> shortcuts = findChildren<QShortcut *>();
+                    for (QShortcut *otherShortcut : shortcuts) {
+                        if (otherShortcut == shortcut || otherShortcut->key() != candidateSequence) {
+                            continue;
+                        }
+
+                        conflictingActionName = otherShortcut->objectName();
+                        if (conflictingActionName.isEmpty()) {
+                            conflictingActionName = "another shortcut";
+                        }
+                        break;
+                    }
+                }
+
+                if (!conflictingActionName.isEmpty()) {
+                    QMessageBox::warning(
+                        &editDialog,
+                        "Shortcut Conflict",
+                        QString("This shortcut is already assigned to %1.").arg(conflictingActionName));
+                    return;
                 }
             }
 
