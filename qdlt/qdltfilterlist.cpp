@@ -179,14 +179,25 @@ bool QDltFilterList::applyRegExStringMsg(QDltMsg &msg) const
                 if(arg.getTypeInfo()==QDltArgument::DltTypeInfoStrg || arg.getTypeInfo()==QDltArgument::DltTypeInfoUtf8)
                 {
                     QString text = arg.getValue().toString();
-                    text.replace(QRegularExpression(filter->regex_search), filter->regex_replace);
-                    arg.setValue(text);
+                    QString replaced = text;
+                    replaced.replace(QRegularExpression(filter->regex_search), filter->regex_replace);
+
+                    /* Only report a replacement when the argument text really
+                     * changed. The callers re-serialise the message when this
+                     * function returns true, and QDltMsg::getMsg() rebuilds the
+                     * payload from the arguments only. Reporting a match without
+                     * a replacement therefore drops the payload of a message
+                     * without arguments, for example a non verbose message. */
+                    if(replaced == text)
+                        continue;
+
+                    arg.setValue(replaced);
                     msg.removeArgument(num);
                     msg.addArgument(arg,num);
+
+                    result = true;
                 }
             }
-
-            result = true;
         }
     }
     return result;
@@ -375,6 +386,47 @@ bool QDltFilterList::LoadFilter(QString _filename, bool replace){
     }
 
     file.close();
+
+    /* Compile the regular expressions of the newly loaded filters only.
+     * QDltFilter::match() uses the compiled QRegularExpression objects
+     * (payloadRegularExpression, headerRegularExpression, ...) rather than
+     * the raw QString fields. Without compiling them, the enableRegexp_*
+     * flags loaded from the .dlf file have no effect. The command line
+     * tools (DltFileExporter / QDltExporter) rely on this compilation,
+     * the GUI compiles the filters again after they have been added to the
+     * project (MainWindow::filterUpdate). The filters that are already in
+     * the list were compiled when they were loaded or edited, so they are
+     * not compiled again when filters are appended.
+     *
+     * An enabled regular expression that does not compile never matches, so
+     * a positive filter would drop every message and a negative filter would
+     * pass every message. Fail the load instead of applying such a filter.
+     * Only a field that match() really uses, i.e. one with both the field
+     * switch and the regexp switch set, can fail: a pattern of a field whose
+     * switch is off never reaches match() and is ignored. */
+    for (int numfilter = 0; numfilter < loadedFilters.size(); ++numfilter)
+    {
+        QDltFilter *loadedFilter = loadedFilters[numfilter];
+
+        if((loadedFilter->enableApid && loadedFilter->enableRegexp_Appid)
+           || (loadedFilter->enableCtid && loadedFilter->enableRegexp_Context)
+           || (loadedFilter->enableHeader && loadedFilter->enableRegexp_Header)
+           || (loadedFilter->enablePayload && loadedFilter->enableRegexp_Payload))
+        {
+            if(!loadedFilter->compileRegexps())
+            {
+                lastLoadError = QString("Invalid regular expression in filter \"%1\": %2")
+                                    .arg(loadedFilter->name, loadedFilter->regexpError());
+
+                for (int numLoadedFilter = 0; numLoadedFilter < loadedFilters.size(); ++numLoadedFilter)
+                {
+                    delete loadedFilters[numLoadedFilter];
+                }
+
+                return false;
+            }
+        }
+    }
 
     if(replace)
         clearFilter();

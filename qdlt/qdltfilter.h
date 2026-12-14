@@ -143,8 +143,15 @@ public:
 
     //! Create regular expressions.
     /*!
+      \return true if all enabled regular expressions are valid.
     */
     bool compileRegexps();
+
+    //! Describe the first enabled regular expression that failed to compile.
+    /*!
+      \return Empty string if all enabled regular expressions are valid.
+    */
+    QString regexpError() const;
 
     //! Check if filter matches.
     /*!

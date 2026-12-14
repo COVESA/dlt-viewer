@@ -500,29 +500,56 @@ void FilterDialog::validate()
       return;
     }
 
-    if(!(getEnableRegexp_Context()||getEnableRegexp_Header()||getEnableRegexp_Payload()))
+    /* match() reads the compiled expression of a field only when its field
+     * switch and its regexp switch are both set. A pattern of a field that
+     * the filter does not use is not compiled by compileRegexps() either, so
+     * validating it here would reject a filter that works. */
+    const bool validateAppid   = getEnableApplicationId() && getEnableRegexp_Appid();
+    const bool validateContext = getEnableContextId() && getEnableRegexp_Context();
+    const bool validateHeader  = getEnableHeaderText() && getEnableRegexp_Header();
+    const bool validatePayload = getEnablePayloadText() && getEnableRegexp_Payload();
+
+    if(!(validateAppid || validateContext || validateHeader || validatePayload))
     {
         emit accept();
         return;
     }
 
     QRegularExpression rx;
-    rx.setPattern(getPayloadText());
-    if(!rx.isValid()) {
-        QMessageBox::warning(this, "Warning", error.arg("PAYLOAD").arg(rx.pattern()).arg(rx.errorString()));
-        return;
+    if(validateAppid)
+    {
+        rx.setPattern(getApplicationId());
+        if(!rx.isValid()) {
+            QMessageBox::warning(this, "Warning", error.arg("APPLICATIONID").arg(rx.pattern()).arg(rx.errorString()));
+            return;
+        }
     }
 
-    rx.setPattern(getHeaderText());
-    if(!rx.isValid()) {
-        QMessageBox::warning(this, "Warning", error.arg("HEADER").arg(rx.pattern()).arg(rx.errorString()));
-        return;
+    if(validatePayload)
+    {
+        rx.setPattern(getPayloadText());
+        if(!rx.isValid()) {
+            QMessageBox::warning(this, "Warning", error.arg("PAYLOAD").arg(rx.pattern()).arg(rx.errorString()));
+            return;
+        }
     }
 
-    rx.setPattern(getContextId());
-    if(!rx.isValid()) {
-        QMessageBox::warning(this, "Warning", error.arg("CONTEXTID").arg(rx.pattern()).arg(rx.errorString()));
-        return;
+    if(validateHeader)
+    {
+        rx.setPattern(getHeaderText());
+        if(!rx.isValid()) {
+            QMessageBox::warning(this, "Warning", error.arg("HEADER").arg(rx.pattern()).arg(rx.errorString()));
+            return;
+        }
+    }
+
+    if(validateContext)
+    {
+        rx.setPattern(getContextId());
+        if(!rx.isValid()) {
+            QMessageBox::warning(this, "Warning", error.arg("CONTEXTID").arg(rx.pattern()).arg(rx.errorString()));
+            return;
+        }
     }
 
     emit accept();

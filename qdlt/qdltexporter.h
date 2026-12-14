@@ -47,13 +47,15 @@ private:
      * \param index True index to QDltFile of the message
      * \param to File to write to
      * \param msg msg to get the data from
+     * \param replacementList Filter list whose replacement rules are applied to
+     *        the exported text. If null, the filter list of QDltFile is used.
      */
-    void writeCSVLine(int index, QDltMsg msg,QFile &to);
+    void writeCSVLine(int index, QDltMsg msg,QFile &to, QDltFilterList *replacementList = nullptr);
 
     bool startExport();
     bool finish();
     bool getMsg(unsigned long int num, QDltMsg &msg, QByteArray &buf);
-    bool exportMsg(unsigned long int num, QDltMsg &msg,QByteArray &buf,QFile &to);
+    bool exportMsg(unsigned long int num, QDltMsg &msg,QByteArray &buf,QFile &to, QDltFilterList *replacementList = nullptr);
     QByteArray createDltMessage(const QDltMsg &msg, const QString &payload);
 
 public:
@@ -89,6 +91,12 @@ public:
      */
     void setMultifilterFilenames(QStringList multifilterFilenames);
 
+    /* Decode the messages without a user interaction, as the command line
+     * tools do. The GUI keeps using the state of QDltOptManager.
+     * \param headless true to always decode with triggeredByUser = 0
+     */
+    void setHeadlessDecode(bool headless);
+
   signals:
 
     void clipboard(QString text);
@@ -118,6 +126,7 @@ private:
     QList<QFile*> multifilterFilesList;
     QList<QDltFilterList*> multifilterFilterList;
     QString signature;
+    bool headlessDecode;
     CQDltFileMessageStoreAdapter messageStore;
     CDecodeCacheService decodeCacheService;
 };

@@ -160,8 +160,9 @@ install(DIRECTORY "."
 
 find_package(GTest)
 # configure unit tests only if gtest found on the system
+# (enable_testing() is called once in the top-level CMakeLists.txt, so ctest
+# finds the tests from every build directory)
 if (GTest_FOUND)
     message(STATUS "Tests enabled")
-    enable_testing()
     add_subdirectory(tests)
 endif()

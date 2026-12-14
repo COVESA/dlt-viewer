@@ -38,6 +38,12 @@ QDltFile::QDltFile()
     filterFlag = false;
     sortByTimeFlag = false;
     sortByTimestampFlag = false;
+    /* Parse DLTv2 messages by default. QDltMsg::setMsg() uses the DLTv1 branch
+     * for DLTv1 messages anyway, while without DLTv2 support a DLTv2 message
+     * is parsed as DLTv1 garbage without an error, so the retry of
+     * QDltFile::getMsgNoCache() never runs. The GUI sets this from the
+     * settings. */
+    dltv2Support = true;
 
     recentRequestedIndices.fill(-1);
     cache.setMaxCost(1000);

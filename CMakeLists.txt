@@ -179,6 +179,8 @@ if(DLT_PARSER)
     add_subdirectory(parser)
 endif()
 
+enable_testing()
+
 add_subdirectory(qdlt)
 add_subdirectory(src)
 add_subdirectory(plugin)

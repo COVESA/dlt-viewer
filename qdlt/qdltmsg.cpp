@@ -439,6 +439,7 @@ bool QDltMsg::setMsg(const QByteArray& buf, bool withStorageHeader,bool supportD
     quint32 storageHeaderTimestampNanoseconds = 0; Q_UNUSED(storageHeaderTimestampNanoseconds)
     quint64 storageHeaderTimestampSeconds = 0;
     QString storageHeaderEcuId;
+    bool storageHeaderIsV2 = false;
 
     /* empty message */
     clear();
@@ -470,6 +471,7 @@ bool QDltMsg::setMsg(const QByteArray& buf, bool withStorageHeader,bool supportD
             }
             storageHeaderEcuId = QString(buf.mid(14,ecuIdLength));
             sizeStorageHeader = 14 + ecuIdLength;
+            storageHeaderIsV2 = true;
 
         }
         else
@@ -840,7 +842,12 @@ bool QDltMsg::setMsg(const QByteArray& buf, bool withStorageHeader,bool supportD
         else
         {
             if(storageheader)
-                ecuid = QString(QByteArray(storageheader->ecu,4));
+            {
+                /* A DLTv2 storage header carries the ECU id after a length
+                 * byte, so it cannot be read through DltStorageHeader. */
+                ecuid = storageHeaderIsV2 ? storageHeaderEcuId
+                                          : QString(QByteArray(storageheader->ecu,4));
+            }
         }
 
         /* read optional App Id and Ctx Id */
