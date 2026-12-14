@@ -689,8 +689,35 @@ void CSearchDialog::focusRow(long int searchLine)
     table->viewport()->update();
 }
 
+bool CSearchDialog::validateSearchTermOrFilter()
+{
+    const bool hasAdvancedSearch = !getApIDText().isEmpty()
+        || !getCtIDText().isEmpty()
+        || (ui->radioTimestamp->isChecked()
+            && !getTimeStampStart().isEmpty()
+            && !getTimeStampEnd().isEmpty())
+        || ui->radioTime->isChecked();
+    if (getText().isEmpty() && !hasAdvancedSearch)
+    {
+        qWarning() << "Search requires a search term";
+        if (!QDltOptManager::getInstance()->issilentMode())
+            QMessageBox::warning(this, tr("Search"), tr("No search term entered"));
+        return false;
+    }
+    return true;
+}
+
+void CSearchDialog::accept()
+{
+    if (validateSearchTermOrFilter())
+        QDialog::accept();
+}
+
 int CSearchDialog::find()
 {
+    if (!validateSearchTermOrFilter())
+        return -1;
+
     isSearchCancelled.store(false, std::memory_order_relaxed);
 
     emit addActionHistory();
@@ -1008,15 +1035,17 @@ void CSearchDialog::findNextClicked()
         return;
 #else
         int result = find();
-        for (int i = 0; i < lineEdits.size(); i++)
-            setSearchColour(lineEdits.at(i), result);
+        if (result >= 0)
+            for (int i = 0; i < lineEdits.size(); i++)
+                setSearchColour(lineEdits.at(i), result);
         return;
 #endif
     }
 
     int result = find();
-    for(int i=0; i<lineEdits.size();i++)
-        setSearchColour(lineEdits.at(i),result);
+    if (result >= 0)
+        for(int i=0; i<lineEdits.size();i++)
+            setSearchColour(lineEdits.at(i),result);
 }
 
 void CSearchDialog::findPreviousClicked()
@@ -1030,15 +1059,17 @@ void CSearchDialog::findPreviousClicked()
         return;
 #else
         int result = find();
-        for (int i = 0; i < lineEdits.size(); i++)
-            setSearchColour(lineEdits.at(i), result);
+        if (result >= 0)
+            for (int i = 0; i < lineEdits.size(); i++)
+                setSearchColour(lineEdits.at(i), result);
         return;
 #endif
     }
 
     int result = find();
-    for(int i=0; i<lineEdits.size();i++)
-        setSearchColour(lineEdits.at(i),result);
+    if (result >= 0)
+        for(int i=0; i<lineEdits.size();i++)
+            setSearchColour(lineEdits.at(i),result);
 }
 
 void CSearchDialog::on_lineEditSearch_textEdited(QString newText)

@@ -56,6 +56,7 @@
 #include "searchform.h"
 #include "updatechecker.h"
 #include "crlffilterwindow.h"
+#include "qdltimporter.h"
 
 /**
  * @brief Namespace to contain the toolbar positions.
@@ -106,7 +107,6 @@ namespace ToolbarPosition {
 extern "C"
 {
 #include "dlt_common.h"
-#include "qdltimporter.h"
 }
 
 namespace Ui {
