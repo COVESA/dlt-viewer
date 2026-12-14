@@ -15,6 +15,27 @@ Known issues
 Changes
 -------
 
+2.31.2
+
+* Support compressed MF4 import blocks (#850)
+* Make CMake installation comply with GNU/FHS paths (#845)
+* Align PACKAGE_PATCH_LEVEL with PACKAGE_VERSION (#870)
+* Add macOS rpath support and fix plugin relative paths (#868)
+* Prevent right-clicking from cancelling a selection (#875)
+* Fix installation path for ReleaseNotes_Parser.txt (#874)
+* Fix a manual typo and broken PDF link (#873)
+* Avoid reloading plugins for empty versions (#872)
+* Generate sample DLT files from Git history (#876)
+* Initial release of the dltmcpplugin (#859)
+* Allow smaller message row heights (#877)
+* Drop macOS 14 from PR builds (#882)
+* Use the proper layout for the filter dialog (#862)
+* Reset the log level (#884)
+* Log CI progress lines only in command-line mode (#861)
+* Improve MF4 import handling and log splitting (#887)
+* Fix heap corruption when file-transfer packages are missing (#879)
+* Observation fixes for release 2.31.2 (#888)
+
 2.31.1
 
 * Make resource icons transparent and 512x512 (#864)
