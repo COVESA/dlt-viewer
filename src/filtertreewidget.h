@@ -14,6 +14,9 @@ public:
     void keyReleaseEvent(QKeyEvent *event);
     void deleteSelected();
 
+private:
+    bool wouldNestGroups(const QDropEvent *event) const;
+
 signals:
     void filterItemDropped();
     void filterCountChanged();
