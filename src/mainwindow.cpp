@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <QMimeData>
 #include <QTreeView>
+#include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QProgressDialog>
 #include <QTemporaryFile>
@@ -38,6 +39,7 @@
 #include <QHash>
 #include <QLabel>
 #include <QInputDialog>
+#include <QKeySequenceEdit>
 #include <QByteArray>
 #include <QSet>
 #include <QSysInfo>
@@ -347,6 +349,33 @@ MainWindow::~MainWindow()
     delete m_shortcut_searchnext;
     delete m_shortcut_searchprev;
     delete m_crlfFilterWindow;
+}
+
+QList<MainWindow::ConfigurableShortcut> MainWindow::configurableShortcuts() const
+{
+    return {
+        {"New", "shortcuts/new", ui->action_menuFile_New, nullptr},
+        {"Open", "shortcuts/open", ui->action_menuFile_Open, nullptr},
+        {"Save As", "shortcuts/saveas", ui->action_menuFile_SaveAs, nullptr},
+        {"Clear", "shortcuts/clear", ui->action_menuFile_Clear, nullptr},
+        {"Import DLT Stream", "shortcuts/importdlt", ui->action_menuFile_Import_DLT_Stream, nullptr},
+        {"Import DLT Stream with serial header", "shortcuts/importdltserial", ui->action_menuFile_Import_DLT_Stream_with_Serial_Header, nullptr},
+        {"Find", "shortcuts/find", ui->action_menuSearch_Find, nullptr},
+        {"Jump To", "shortcuts/jumpto", ui->actionJump_To, nullptr},
+        {"New Project", "shortcuts/newproject", ui->action_menuProject_New, nullptr},
+        {"Open Project", "shortcuts/openproject", ui->action_menuProject_Open, nullptr},
+        {"Save Project", "shortcuts/saveproject", ui->action_menuProject_Save, nullptr},
+        {"Expand All ECU", "shortcuts/expandallecus", ui->action_menuConfig_Expand_All_ECUs, nullptr},
+        {"Collapse All ECU", "shortcuts/collapseallecus", ui->action_menuConfig_Collapse_All_ECUs, nullptr},
+        {"Copy Payload", "shortcuts/copypayload", nullptr, copyPayloadShortcut},
+        {"Mark/Unmark line(s)", "shortcuts/mark", nullptr, markShortcut},
+        {"Find Next", "shortcuts/searchnext", nullptr, m_shortcut_searchnext},
+        {"Find Previous", "shortcuts/searchprev", nullptr, m_shortcut_searchprev},
+        {"Next marked line", "shortcuts/nextmarked", nullptr, nextMarkedShortcut},
+        {"Previous marked line", "shortcuts/prevmarked", nullptr, prevMarkedShortcut},
+        {"Info", "shortcuts/info", ui->action_menuHelp_Info, nullptr},
+        {"Quit", "shortcuts/quit", ui->action_menuFile_Quit, nullptr}
+    };
 }
 
 void MainWindow::initState()
@@ -751,6 +780,18 @@ void MainWindow::initSignalConnections()
     connect(m_shortcut_searchnext, &QShortcut::activated, m_searchDlg, &CSearchDialog::findNextClicked);
     m_shortcut_searchprev = new QShortcut(QKeySequence("F2"), this);
     connect(m_shortcut_searchprev, &QShortcut::activated, m_searchDlg, &CSearchDialog::findPreviousClicked);
+
+    for (const ConfigurableShortcut &entry : configurableShortcuts()) {
+        const QString defaultSequence = entry.action
+            ? entry.action->shortcut().toString(QKeySequence::PortableText)
+            : entry.shortcut->key().toString(QKeySequence::PortableText);
+        const QKeySequence sequence(settings->value(entry.settingKey, defaultSequence).toString());
+        if (entry.action) {
+            entry.action->setShortcut(sequence);
+        } else {
+            entry.shortcut->setKey(sequence);
+        }
+    }
 
     connect(ui->tableView->horizontalHeader(), SIGNAL(sectionDoubleClicked(int)), this, SLOT(sectionInTableDoubleClicked(int)));
 
@@ -6187,55 +6228,18 @@ void MainWindow::on_actionShortcuts_List_triggered(){
     headerFeature->setFont(headerFont);
     model->setHorizontalHeaderItem(1, headerFeature);
 
-    // Define shortcut variables
-    const QString shortcutNew = "Ctrl + N";
-    const QString shortcutOpen = "Ctrl + O";
-    const QString shortcutSave = "Ctrl + S";
-    const QString shortcutClear = "Ctrl + E";
-    const QString shortcutimportDLT = "Ctrl + I";
-    const QString shortcutimportSerialHeader = "Ctrl + J";
-    const QString shortcutFind = "Ctrl + F";
-    const QString shortcutJumpTo = "Ctrl + G";
-    const QString shortcutNewProject = "Ctrl + Shift + G";
-    const QString shortcutOpenProject = "Ctrl + Shift + O";
-    const QString shortcutSaveProject = "Ctrl + Shift + S";
-    const QString shortcutExpandAllECU = "Ctrl++";
-    const QString shortcutCollapseAllECU = "Ctrl+";
-    const QString shortcutCopyPayload = "Ctrl + P";
-    const QString shortcutMark = "Ctrl + M";
-    const QString shortcutNextMark = "F4";
-    const QString shortcutPrevMark = "F5";
-    const QString shortcutInfo = "F1";
-    const QString shortcutQuit = "Ctrl + Q";
+    const QList<ConfigurableShortcut> shortcutEntries = configurableShortcuts();
 
-    // Store shortcuts dynamically using a list of pairs
-    QList<QPair<QString, QString>> shortcutsList = {
+    for (int i = 0; i < shortcutEntries.size(); ++i) {
+        const ConfigurableShortcut &entry = shortcutEntries.at(i);
+        const QKeySequence keySequence = entry.action
+            ? entry.action->shortcut()
+            : entry.shortcut->key();
 
-        {"New", shortcutNew},
-        {"Open", shortcutOpen},
-        {"Save As", shortcutSave},
-        {"Clear", shortcutClear},
-        {"Import DLT Stream", shortcutimportDLT},
-        {"Import DLT Stream with serial header", shortcutimportSerialHeader},
-        {"Find", shortcutFind},
-        {"Jump To", shortcutJumpTo},
-        {"New Project", shortcutNewProject},
-        {"Open Project", shortcutOpenProject},
-        {"Save Project", shortcutSaveProject},
-        {"Expand All ECU", shortcutExpandAllECU},
-        {"Collapse All ECU", shortcutCollapseAllECU},
-        {"Copy Payload", shortcutCopyPayload},
-        {"Mark/Unmark line(s)", shortcutMark},
-        {"Next marked line", shortcutNextMark},
-        {"Previous marked line", shortcutPrevMark},
-        {"Info", shortcutInfo},
-        {"Quit", shortcutQuit},
-    };
-
-    for (int i = 0; i < shortcutsList.size(); ++i) {
         model->insertRow(i);
-        model->setData(model->index(i, 0), shortcutsList[i].first);
-        model->setData(model->index(i, 1), shortcutsList[i].second);
+        model->setData(model->index(i, 0), entry.label);
+        model->setData(model->index(i, 1), keySequence.toString(QKeySequence::PortableText));
+        model->setData(model->index(i, 1), entry.settingKey, Qt::UserRole);
 
         // Make the items non-editable
         for (int j = 0; j < 2; ++j) {
@@ -6255,9 +6259,128 @@ void MainWindow::on_actionShortcuts_List_triggered(){
     }
 
     table->setModel(model);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     QVBoxLayout *layout = new QVBoxLayout(shortcutDialog);
     layout->addWidget(table);
+
+    QPushButton *editShortcutButton = new QPushButton("Edit Selected Shortcut", shortcutDialog);
+    editShortcutButton->setEnabled(false);
+    layout->addWidget(editShortcutButton, 0, Qt::AlignRight);
+
+    connect(table->selectionModel(), &QItemSelectionModel::currentRowChanged,
+            editShortcutButton, [editShortcutButton, model](const QModelIndex &current, const QModelIndex &) {
+        const QModelIndex shortcutIndex = current.isValid() ? model->index(current.row(), 1) : QModelIndex();
+        editShortcutButton->setEnabled(
+            shortcutIndex.isValid() && !shortcutIndex.data(Qt::UserRole).toString().isEmpty());
+    });
+
+    connect(editShortcutButton, &QPushButton::clicked, shortcutDialog,
+            [this, shortcutDialog, table, model, shortcutEntries]() {
+        const QModelIndex currentIndex = table->currentIndex();
+        if (!currentIndex.isValid()) {
+            return;
+        }
+
+        const QModelIndex shortcutIndex = model->index(currentIndex.row(), 1);
+        const ConfigurableShortcut entry = shortcutEntries.at(currentIndex.row());
+
+        QDialog editDialog(shortcutDialog);
+        editDialog.setWindowTitle("Edit Shortcut");
+
+        QVBoxLayout *editLayout = new QVBoxLayout(&editDialog);
+        const QKeySequence currentSequence = entry.action
+            ? entry.action->shortcut()
+            : entry.shortcut->key();
+        QKeySequenceEdit *keySequenceEdit = new QKeySequenceEdit(currentSequence, &editDialog);
+        editLayout->addWidget(keySequenceEdit);
+
+        QDialogButtonBox *buttonBox = new QDialogButtonBox(
+            QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &editDialog);
+        connect(buttonBox, &QDialogButtonBox::accepted, &editDialog, [&]() {
+            const QKeySequence candidateSequence = keySequenceEdit->keySequence();
+            if (!candidateSequence.isEmpty()) {
+                QString conflictingActionName;
+                const QList<QAction *> actions = findChildren<QAction *>();
+                const auto sequencesConflict = [](const QKeySequence &first, const QKeySequence &second) {
+                    if (first.isEmpty() || second.isEmpty()) {
+                        return false;
+                    }
+
+                    const int commonLength = qMin(first.count(), second.count());
+                    for (int i = 0; i < commonLength; ++i) {
+                        if (first[i] != second[i]) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                for (QAction *otherAction : actions) {
+                    if (otherAction == entry.action) {
+                        continue;
+                    }
+
+                    for (const QKeySequence &otherSequence : otherAction->shortcuts()) {
+                        if (!sequencesConflict(candidateSequence, otherSequence)) {
+                            continue;
+                        }
+
+                        conflictingActionName = otherAction->text().remove('&');
+                        if (conflictingActionName.isEmpty()) {
+                            conflictingActionName = otherAction->objectName();
+                        }
+                        break;
+                    }
+                    if (!conflictingActionName.isEmpty()) {
+                        break;
+                    }
+                }
+
+                if (conflictingActionName.isEmpty()) {
+                    const QList<QShortcut *> shortcuts = findChildren<QShortcut *>();
+                    for (QShortcut *otherShortcut : shortcuts) {
+                        if (otherShortcut == entry.shortcut
+                            || !sequencesConflict(candidateSequence, otherShortcut->key())) {
+                            continue;
+                        }
+
+                        conflictingActionName = otherShortcut->objectName();
+                        if (conflictingActionName.isEmpty()) {
+                            conflictingActionName = "another shortcut";
+                        }
+                        break;
+                    }
+                }
+
+                if (!conflictingActionName.isEmpty()) {
+                    QMessageBox::warning(
+                        &editDialog,
+                        "Shortcut Conflict",
+                        QString("This shortcut is already assigned to %1.").arg(conflictingActionName));
+                    return;
+                }
+            }
+
+            editDialog.accept();
+        });
+        connect(buttonBox, &QDialogButtonBox::rejected, &editDialog, &QDialog::reject);
+        editLayout->addWidget(buttonBox);
+
+        if (editDialog.exec() != QDialog::Accepted) {
+            return;
+        }
+
+        const QKeySequence keySequence = keySequenceEdit->keySequence();
+        const QString keySequenceText = keySequence.toString(QKeySequence::PortableText);
+        settings->setValue(entry.settingKey, keySequenceText);
+        if (entry.action) {
+            entry.action->setShortcut(keySequence);
+        } else {
+            entry.shortcut->setKey(keySequence);
+        }
+        model->setData(shortcutIndex, keySequenceText);
+    });
 
     shortcutDialog->setLayout(layout);
     shortcutDialog->exec();
@@ -7933,7 +8056,7 @@ void MainWindow::on_tableView_customContextMenuRequested(QPoint pos)
     menu.addAction(action);
 
     action = new QAction("C&opy Selection Payload to Clipboard", &menu);
-    action->setShortcut(QKeySequence("Ctrl+P"));
+    action->setShortcut(copyPayloadShortcut->key());
     connect(action, SIGNAL(triggered()), this, SLOT(onActionMenuConfigCopyPayloadToClipboardTriggered()));
     menu.addAction(action);
 
@@ -7981,7 +8104,7 @@ void MainWindow::on_tableView_customContextMenuRequested(QPoint pos)
     menu.addSeparator();
 
     action = new QAction("Mark/Unmark line(s)", &menu);
-    action->setShortcut(QKeySequence("Ctrl+M"));
+    action->setShortcut(markShortcut->key());
     connect(action, SIGNAL(triggered()), this, SLOT(mark_unmark_lines()));
     menu.addAction(action);
 

@@ -21,6 +21,9 @@
 #define MAINWINDOW_H
 
 #include <QFile>
+#include <QAction>
+#include <QList>
+#include <QString>
 #include <QTimer>
 #include <QDir>
 #include <QShortcut>
@@ -128,6 +131,14 @@ public:
     bool isBackgroundOperationInProgress() const;
 
 private:
+    struct ConfigurableShortcut {
+        QString label;
+        QString settingKey;
+        QAction *action;
+        QShortcut *shortcut;
+    };
+
+    QList<ConfigurableShortcut> configurableShortcuts() const;
     void setupSortByTimestampToolbarButton();
 
     Ui::MainWindow *ui;
