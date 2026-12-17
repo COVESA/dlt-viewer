@@ -18,6 +18,7 @@
  */
 
 #include <QFile>
+#include <QDir>
 #include <QXmlStreamReader>
 #include <QXmlStreamWriter>
 #include <QMessageBox>
@@ -257,6 +258,31 @@ ApplicationItem *EcuItem::find(const QString &apid) const {
             return appitem;
     }
     return nullptr;
+}
+
+int EcuItem::liveLogLevelForContext(const QString &apid, const QString &ctid) const
+{
+    int level = liveLogLevel;
+    if(auto *appitem = find(apid))
+    {
+        if(appitem->liveLogLevel != QDltMsg::DltLogUnknown)
+        {
+            level = appitem->liveLogLevel;
+        }
+        for(int i = 0; i < appitem->childCount(); ++i)
+        {
+            const auto *context = static_cast<ContextItem *>(appitem->child(i));
+            if(context->id == ctid)
+            {
+                if(context->liveLogLevel != QDltMsg::DltLogUnknown)
+                {
+                    level = context->liveLogLevel;
+                }
+                break;
+            }
+        }
+    }
+    return level;
 }
 
 ApplicationItem::ApplicationItem(QTreeWidgetItem *parent)
@@ -1178,11 +1204,21 @@ bool Project::LoadFilter(QString filename, bool replace){
     {
         if ( QDltOptManager::getInstance()->issilentMode() == false )
         {
-            QMessageBox::critical(0, QString("DLT Viewer"),QString("Loading DLT Filter file failed!"));
+            QMessageBox msgBox(
+                QMessageBox::Critical,
+                QString("DLT Viewer"),
+                QString("Loading DLT filter file failed:\n%1").arg(QDir::toNativeSeparators(filename)),
+                QMessageBox::Ok);
+            if(!filterList.getLastLoadError().isEmpty())
+            {
+                msgBox.setDetailedText(filterList.getLastLoadError());
+            }
+            msgBox.exec();
         }
         else
         {
-            qDebug() << "Loading" << filterList.getFilename() << " DLT Filter file failed !";
+            qDebug() << "Loading" << QDir::toNativeSeparators(filename) << "DLT filter file failed!"
+                     << filterList.getLastLoadError();
         }
         return false;
     }
