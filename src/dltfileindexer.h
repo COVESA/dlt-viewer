@@ -85,7 +85,7 @@ public:
     bool indexDefaultFilter();
 
     // run the filter scan on multiple worker threads, each owning its own file handle and local result lists
-    bool indexFilterParallel(quint64 start, quint64 end, QDltFilterList &filterList, bool silentMode);
+    bool indexFilterParallel(quint64 start, quint64 end, QDltFilterList &filterList, bool silentMode, bool maxThreadsEnabled);
 
     // load/save filter index from/to file
     bool loadFilterIndexCache(QDltFilterList &filterList, QVector<qint64> &index, QStringList filenames);
