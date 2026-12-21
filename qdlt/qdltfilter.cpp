@@ -115,6 +115,7 @@ void QDltFilter::clear()
     enableLogLevelMax = false;
     enableLogLevelMin = false;
     enableMarker = false;
+    enableMessageId = false;
     enableRegexSearchReplace = false;
 
     filterColour = "#000000"; // QColor() default contructor initializes to an invalid color RGB 0,0,0
@@ -122,6 +123,16 @@ void QDltFilter::clear()
     logLevelMin = 0;
     messageIdMax=0;
     messageIdMin=0;
+
+    /* The compiled expressions are generated from the strings above, so they
+     * must not survive a clear(): compileRegexps() only compiles the fields
+     * that match() uses, so an expression of a field that is not enabled
+     * would keep the pattern of the previous filter element, and an
+     * expression with an empty pattern matches everything. */
+    headerRegularExpression = QRegularExpression();
+    payloadRegularExpression = QRegularExpression();
+    contextRegularExpression = QRegularExpression();
+    appidRegularExpression = QRegularExpression();
 }
 
 bool QDltFilter::isMarker() const
@@ -141,24 +152,64 @@ bool QDltFilter::isNegative() const
 
 bool QDltFilter::compileRegexps()
 {
+    /* Only a field that match() really uses decides whether the filter works:
+     * a pattern of a field whose switch is off is never read, so it is not
+     * compiled and cannot fail the load. */
+    bool valid = true;
 
-    headerRegularExpression.setPattern(header);
-    payloadRegularExpression.setPattern(payload);
-    contextRegularExpression.setPattern(ctid);
-    appidRegularExpression.setPattern(apid);
+    if(enableApid && enableRegexp_Appid)
+    {
+        appidRegularExpression.setPattern(apid);
+        valid = appidRegularExpression.isValid() && valid;
+    }
 
-    headerRegularExpression.setPatternOptions(
-        ignoreCase_Header ? QRegularExpression::CaseInsensitiveOption
-                          : QRegularExpression::NoPatternOption);
-    payloadRegularExpression.setPatternOptions(
-        QRegularExpression::DotMatchesEverythingOption |
-        (ignoreCase_Payload ? QRegularExpression::CaseInsensitiveOption
-                            : QRegularExpression::NoPatternOption));
+    if(enableCtid && enableRegexp_Context)
+    {
+        contextRegularExpression.setPattern(ctid);
+        valid = contextRegularExpression.isValid() && valid;
+    }
 
-    return (headerRegularExpression.isValid() &&
-            payloadRegularExpression.isValid() &&
-            contextRegularExpression.isValid() &&
-            appidRegularExpression.isValid());
+    if(enableHeader && enableRegexp_Header)
+    {
+        headerRegularExpression.setPattern(header);
+        headerRegularExpression.setPatternOptions(
+            ignoreCase_Header ? QRegularExpression::CaseInsensitiveOption
+                              : QRegularExpression::NoPatternOption);
+        valid = headerRegularExpression.isValid() && valid;
+    }
+
+    if(enablePayload && enableRegexp_Payload)
+    {
+        payloadRegularExpression.setPattern(payload);
+        payloadRegularExpression.setPatternOptions(
+            QRegularExpression::DotMatchesEverythingOption |
+            (ignoreCase_Payload ? QRegularExpression::CaseInsensitiveOption
+                                : QRegularExpression::NoPatternOption));
+        valid = payloadRegularExpression.isValid() && valid;
+    }
+
+    return valid;
+}
+
+QString QDltFilter::regexpError() const
+{
+    if(enableHeader && enableRegexp_Header && !headerRegularExpression.isValid())
+        return QString("header \"%1\": %2")
+            .arg(header, headerRegularExpression.errorString());
+
+    if(enablePayload && enableRegexp_Payload && !payloadRegularExpression.isValid())
+        return QString("payload \"%1\": %2")
+            .arg(payload, payloadRegularExpression.errorString());
+
+    if(enableCtid && enableRegexp_Context && !contextRegularExpression.isValid())
+        return QString("context \"%1\": %2")
+            .arg(ctid, contextRegularExpression.errorString());
+
+    if(enableApid && enableRegexp_Appid && !appidRegularExpression.isValid())
+        return QString("application id \"%1\": %2")
+            .arg(apid, appidRegularExpression.errorString());
+
+    return QString();
 }
 
 bool QDltFilter::match(const QDltMsg &msg) const
@@ -315,9 +366,12 @@ void QDltFilter::LoadFilterItem(QXmlStreamReader &xml)
     }
     if(xml.name() == QString("enableregexp"))    //legacy
     {
-        enableRegexp_Appid   = xml.readElementText().toInt();
-        enableRegexp_Context = xml.readElementText().toInt();
-        enableRegexp_Header  = xml.readElementText().toInt();
+        /* The legacy format had a single flag that enabled the regular
+         * expressions of the header and the payload text. readElementText()
+         * consumes the element, so it has to be read only once. */
+        const bool enableRegexp = xml.readElementText().toInt();
+        enableRegexp_Header  = enableRegexp;
+        enableRegexp_Payload = enableRegexp;
     }
     if(xml.name() == QString("enableregexp_Appid"))
     {
