@@ -12,6 +12,7 @@
 #include <optmanager.h>
 
 #include "dltfileexporter.h"
+#include "pluginlifecycle.h"
 
 /*
  * Examples:
@@ -171,7 +172,14 @@ int main(int argc, char *argv[])
         {
             qDebug() << "Load DLT Filter:" << i;
             if(!filterList.LoadFilter(i,false))
-                qDebug() << "ERROR: Failed loading filter:" << i;
+            {
+                /* Do not continue with an incomplete filter list: the export
+                 * would write the messages that the filter was meant to drop.
+                 * Exit with a failing status instead. */
+                qDebug() << "ERROR: Failed loading filter:" << i
+                         << filterList.getLastLoadError();
+                return 1;
+            }
             dltFile.setFilterList(filterList);
             dltFile.enableFilter(true);
         }
@@ -180,6 +188,11 @@ int main(int argc, char *argv[])
         qDebug() << "### Create index";
         dltFile.createIndex();
         qDebug() << "Number of messages:" << dltFile.size();
+
+        // Run the viewer plugin lifecycle once, as the GUI does while
+        // indexing, so that stateful decoders see the same state in every
+        // export below.
+        runPluginLifecycle(dltFile, pluginManager);
 
         // Create filter index
         //qDebug() << "### Create filter index";
@@ -192,6 +205,7 @@ int main(int argc, char *argv[])
             qDebug() << "### Convert to DLT";
             DltFileExporter exporter(dltFile);
             exporter.setFilterList(opt.getFilterFiles(), opt.isMultifilter());
+            exporter.setPluginManager(&pluginManager);
 
             if (const auto& split = opt.getSplit(); split)
                 exporter.setMaxOutputSize(split->toBytesCount());
@@ -204,6 +218,7 @@ int main(int argc, char *argv[])
         {
             qDebug() << "### Convert to ASCII";
             QDltExporter exporter(&dltFile,opt.getConvertDestFile(),&pluginManager,QDltExporter::FormatAscii,QDltExporter::SelectionAll,0,1,0,0,opt.getDelimiter(),opt.getSignature());
+            exporter.setHeadlessDecode(true);
             if(opt.isMultifilter())
                 exporter.setMultifilterFilenames(opt.getFilterFiles());
             else
@@ -216,6 +231,7 @@ int main(int argc, char *argv[])
         {
             qDebug() << "### Convert to CSV";
             QDltExporter exporter(&dltFile,opt.getConvertDestFile(),&pluginManager,QDltExporter::FormatCsv,QDltExporter::SelectionAll,0,1,0,0,opt.getDelimiter(),opt.getSignature());
+            exporter.setHeadlessDecode(true);
             if(opt.isMultifilter())
                 exporter.setMultifilterFilenames(opt.getFilterFiles());
             else
@@ -228,6 +244,7 @@ int main(int argc, char *argv[])
         {
             qDebug() << "### Convert to UTF8";
             QDltExporter exporter(&dltFile,opt.getConvertDestFile(),&pluginManager,QDltExporter::FormatUTF8,QDltExporter::SelectionAll,0,1,0,0,opt.getDelimiter(),opt.getSignature());
+            exporter.setHeadlessDecode(true);
             if(opt.isMultifilter())
                 exporter.setMultifilterFilenames(opt.getFilterFiles());
             else
@@ -241,6 +258,7 @@ int main(int argc, char *argv[])
         {
             qDebug() << "### Convert to decoded DLT";
             QDltExporter exporter(&dltFile,opt.getConvertDestFile(),&pluginManager,QDltExporter::FormatDltDecoded,QDltExporter::SelectionAll,0,1,0,0,opt.getDelimiter(),opt.getSignature());
+            exporter.setHeadlessDecode(true);
             if(opt.isMultifilter())
                 exporter.setMultifilterFilenames(opt.getFilterFiles());
             else

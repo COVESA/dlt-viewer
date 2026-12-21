@@ -739,6 +739,7 @@ bool Project::Load(QString filename)
     QXmlStreamReader xml(&file);
 
     QMultiMap<int, QString> pluginExecutionPrio;
+    QStringList invalidFilterErrors;
 
     while (!xml.atEnd())
     {
@@ -1011,8 +1012,27 @@ bool Project::Load(QString filename)
               {
                   if(filter && filteritem)
                   {
-                    filter->addTopLevelItem(filteritem);
-                    filteritem->update();
+                    bool regexpsValid = true;
+                    if((filteritem->filter.enableApid && filteritem->filter.enableRegexp_Appid)
+                       || (filteritem->filter.enableCtid && filteritem->filter.enableRegexp_Context)
+                       || (filteritem->filter.enableHeader && filteritem->filter.enableRegexp_Header)
+                       || (filteritem->filter.enablePayload && filteritem->filter.enableRegexp_Payload))
+                    {
+                        regexpsValid = filteritem->filter.compileRegexps();
+                    }
+
+                    if(!regexpsValid && filteritem->filter.enableFilter)
+                    {
+                        invalidFilterErrors.append(QString("Filter \"%1\": %2")
+                                                       .arg(filteritem->filter.name,
+                                                            filteritem->filter.regexpError()));
+                        delete filteritem;
+                    }
+                    else
+                    {
+                        filter->addTopLevelItem(filteritem);
+                        filteritem->update();
+                    }
                   }
                   filteritem = 0;
 
@@ -1045,6 +1065,17 @@ bool Project::Load(QString filename)
     }
     plugin->sortAccordingPriority(sorted_plugins);
 
+    if(!invalidFilterErrors.isEmpty())
+    {
+        qDebug() << "Skipped filters with invalid regular expressions:" << invalidFilterErrors;
+        if ( QDltOptManager::getInstance()->issilentMode() == false )
+        {
+            QMessageBox::warning(0, QString("DLT Viewer"),
+                                 QString("The following filters contain invalid regular expressions "
+                                         "and were skipped:\n\n%1")
+                                     .arg(invalidFilterErrors.join("\n")));
+        }
+    }
 
     if (xml.hasError())
     {

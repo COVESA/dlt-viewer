@@ -31,6 +31,7 @@ QDltExporter::QDltExporter(QDltFile *from, QString outputfileName, QDltPluginMan
     this->selection = selection;
 
     this->signature = signature;
+    this->headlessDecode = false;
 }
 
 void QDltExporter::run()
@@ -183,7 +184,7 @@ bool QDltExporter::writeCSVHeader()
     return true;
 }
 
-void QDltExporter::writeCSVLine(int index, QDltMsg msg,QFile &to)
+void QDltExporter::writeCSVLine(int index, QDltMsg msg,QFile &to, QDltFilterList *replacementList)
 {
     QString text("");
 
@@ -234,7 +235,10 @@ void QDltExporter::writeCSVLine(int index, QDltMsg msg,QFile &to)
             break;
         case 'P':
             QString payload = msg.toStringPayload().simplified().remove(QChar::Null);
-            if(from) from->applyRegExString(msg,payload);
+            if(replacementList)
+                replacementList->applyRegExString(msg,payload);
+            else if(from)
+                from->applyRegExString(msg,payload);
             text += escapeCSVValue(payload);
             break;
         }
@@ -288,7 +292,8 @@ bool QDltExporter::startExport()
                     file = new QFile(to.fileName()+"/"+info.baseName()+".csv");
                 QDltFilterList *filterList = new QDltFilterList();
                 if(!filterList->LoadFilter(filename,true))
-                    qDebug() << "Export: Open filter file " << filename << " failed!";
+                    qDebug() << "Export: Open filter file " << filename << " failed!"
+                             << filterList->getLastLoadError();
                 if(!filterList->isEmpty() && file->open(QIODevice::WriteOnly | QIODevice::Text))
                 {
                     qDebug() << "Multifilter export filename: " << file->fileName();
@@ -326,7 +331,8 @@ bool QDltExporter::startExport()
                 file = new QFile(to.fileName()+"/"+info.baseName()+".dlt");
                 QDltFilterList *filterList = new QDltFilterList();
                 if(!filterList->LoadFilter(filename,true))
-                    qDebug() << "Export: Open filter file " << filename << " failed!";
+                    qDebug() << "Export: Open filter file " << filename << " failed!"
+                             << filterList->getLastLoadError();
                 qDebug() << "Multifilter export filename: " << file->fileName();
                 if(!filterList->isEmpty() && file->open(QIODevice::WriteOnly))
                 {
@@ -494,7 +500,7 @@ bool QDltExporter::getMsg(unsigned long int num,QDltMsg &msg,QByteArray &buf)
     return result;
 }
 
-bool QDltExporter::exportMsg(unsigned long int num, QDltMsg &msg, QByteArray &buf,QFile &to)
+bool QDltExporter::exportMsg(unsigned long int num, QDltMsg &msg, QByteArray &buf,QFile &to, QDltFilterList *replacementList)
 {
     if(exportFormat == QDltExporter::FormatDlt)
     {
@@ -513,7 +519,9 @@ bool QDltExporter::exportMsg(unsigned long int num, QDltMsg &msg, QByteArray &bu
             // string argument inside a new verbose DLT message
             QString payload = msg.toStringPayload();
             payload.remove(QChar::Null);
-            if(from)
+            if(replacementList)
+                replacementList->applyRegExString(msg,payload);
+            else if(from)
                 from->applyRegExString(msg,payload);
             QByteArray decodedBuf = createDltMessage(msg, payload);
             if (!decodedBuf.isEmpty())
@@ -558,16 +566,19 @@ bool QDltExporter::exportMsg(unsigned long int num, QDltMsg &msg, QByteArray &bu
             text += " ";
         }
         QString payload = msg.toStringPayload().simplified().remove(QChar::Null);
-        if(from) from->applyRegExString(msg,payload);
+        if(replacementList)
+            replacementList->applyRegExString(msg,payload);
+        else if(from)
+            from->applyRegExString(msg,payload);
         text += payload;
         text += "\n";
         try
          {
             if(exportFormat == QDltExporter::FormatAscii)
                 /* write to file */
-                to.write(text.toLatin1().constData());
+                to.write(text.toLatin1());
             else if (exportFormat == QDltExporter::FormatUTF8)
-                to.write(text.toUtf8().constData());
+                to.write(text.toUtf8());
             else if(exportFormat == QDltExporter::FormatClipboard ||
                     exportFormat == QDltExporter::FormatClipboardPayloadOnly)
                 clipboardString += text;
@@ -579,11 +590,11 @@ bool QDltExporter::exportMsg(unsigned long int num, QDltMsg &msg, QByteArray &bu
     else if(exportFormat == QDltExporter::FormatCsv)
     {
         if(exportSelection == QDltExporter::SelectionAll)
-            writeCSVLine(num, msg,to);
+            writeCSVLine(num, msg,to,replacementList);
         else if(exportSelection == QDltExporter::SelectionFiltered)
-            writeCSVLine(msg.getIndex(), msg,to);
+            writeCSVLine(msg.getIndex(), msg,to,replacementList);
         else if(exportSelection == QDltExporter::SelectionSelected)
-            writeCSVLine(msg.getIndex(), msg,to);
+            writeCSVLine(msg.getIndex(), msg,to,replacementList);
         else
             return false;
     }
@@ -606,7 +617,10 @@ bool QDltExporter::exportMsg(unsigned long int num, QDltMsg &msg, QByteArray &bu
         else
            text += "|" + QString("%1.%2").arg(msg.getTimeString()).arg(msg.getMicroseconds(),6,10,QLatin1Char('0'));
         QString payload = msg.toStringPayload().simplified().remove(QChar::Null);
-        if(from) from->applyRegExString(msg,payload);
+        if(replacementList)
+            replacementList->applyRegExString(msg,payload);
+        else if(from)
+            from->applyRegExString(msg,payload);
         text += "|" + QString("%1.%2").arg(msg.getTimestamp()/10000).arg(msg.getTimestamp()%10000,4,10,QLatin1Char('0')) +
                 "|" + msg.getEcuid() +
                 "|" + msg.getApid() +
@@ -635,6 +649,11 @@ void QDltExporter::setMultifilterFilenames(QStringList multifilterFilenames)
     this->multifilterFilenames=multifilterFilenames;
 }
 
+void QDltExporter::setHeadlessDecode(bool headless)
+{
+    this->headlessDecode = headless;
+}
+
 void QDltExporter::exportMessages()
 {
     QDltMsg msg;
@@ -659,6 +678,10 @@ void QDltExporter::exportMessages()
     }
 
     bool silentMode = !QDltOptManager::getInstance()->issilentMode();
+
+    /* The command line tools never configure QDltOptManager, so they decode
+     * with an explicit headless context instead of its silent mode state. */
+    const int decodeTriggeredByUser = headlessDecode ? 0 : (silentMode ? 1 : 0);
 
     if ( this->stoping_index == 0 || this->stoping_index > this->size || this->stoping_index < this->starting_index )
     {
@@ -722,7 +745,7 @@ void QDltExporter::exportMessages()
                                                                  pluginManager,
                                                                  index,
                                                                  decodeEnabled,
-                                                                 silentMode,
+                                                                 decodeTriggeredByUser,
                                                                  decoded,
                                                                  true,
                                                                  true))
@@ -731,31 +754,36 @@ void QDltExporter::exportMessages()
                 }
                 else
                 {
-                    (void)decodeCacheService.decode(pluginManager, silentMode, msg);
+                    (void)decodeCacheService.decode(pluginManager, decodeTriggeredByUser, msg);
                 }
             }
-            if (exportFormat == QDltExporter::FormatDltDecoded)
+            if (exportFormat == QDltExporter::FormatDltDecoded &&
+                !(msg.getMode() == QDltMsg::DltModeNonVerbose && msg.sizeArguments() == 0))
             {
+                /* QDltMsg::getMsg() rebuilds the payload from the arguments, so
+                 * a non verbose message without arguments would lose its
+                 * payload here and would no longer match the filters. */
                 msg.setNumberOfArguments(msg.sizeArguments());
                 msg.getMsg(buf,true);
             }
         }
 
-        // apply Regex if needed
-        if(exportFormat == QDltExporter::FormatDlt || exportFormat == QDltExporter::FormatDltDecoded)
-        {
-            //FIXME: The following does not work for non verbose messages, must be fixed to enable RegEx for DLT Export again
-            //msg.setNumberOfArguments(msg.sizeArguments());
-            bool isApplied = false;
-            if(from) isApplied = from->applyRegExStringMsg(msg);
-            if(isApplied) msg.getMsg(buf,true);
-        }
+        /* The replacement rules are applied to the arguments of a message, so
+         * they have no effect on a non verbose message without arguments. */
+        const bool applyReplacementRules = (exportFormat == QDltExporter::FormatDlt ||
+                                            exportFormat == QDltExporter::FormatDltDecoded);
 
-        if(filterList.isEmpty() || filterList.checkFilter(msg))
+        // export message
+        if(multifilterFilenames.isEmpty())
         {
-            // export message
-            if(multifilterFilenames.isEmpty())
+            if(filterList.isEmpty() || filterList.checkFilter(msg))
             {
+                /* Apply the replacement rules after the filter decision, as the
+                 * raw DLT export does, so that a replacement cannot change
+                 * which messages are selected. */
+                if(applyReplacementRules && from && from->applyRegExStringMsg(msg))
+                    msg.getMsg(buf,true);
+
                 if(!exportMsg(starting,msg,buf,to))
                 {
                     // finish();
@@ -766,18 +794,27 @@ void QDltExporter::exportMessages()
                 else
                    exportCounter++;
             }
-            else
+        }
+        else
+        {
+            for(int num=0;num<multifilterFilterList.size();num++)
             {
-                for(int num=0;num<multifilterFilterList.size();num++)
-                {
-                    if(multifilterFilterList[num]->checkFilter(msg))
-                    {
-                        if(!exportMsg(starting,msg,buf,*multifilterFilesList[num]))
-                            exportErrors++;
-                        else
-                            exportCounter++;
-                    }
-                }
+                QDltFilterList *multifilterList = multifilterFilterList[num];
+                if(!multifilterList->checkFilter(msg))
+                    continue;
+
+                /* Every filter file gets its own message copy, so that the
+                 * replacement rules of one filter file are not applied to the
+                 * output of the other filter files. */
+                QDltMsg outMsg = msg;
+                QByteArray outBuf = buf;
+                if(applyReplacementRules && multifilterList->applyRegExStringMsg(outMsg))
+                    outMsg.getMsg(outBuf,true);
+
+                if(!exportMsg(starting,outMsg,outBuf,*multifilterFilesList[num],multifilterList))
+                    exportErrors++;
+                else
+                    exportCounter++;
             }
         }
 

@@ -7895,12 +7895,15 @@ void MainWindow::filterUpdate()
         // resize active column automatically
         project.filter->resizeColumnToContents(0);
 
-        if(filter->enableRegexp_Appid || filter->enableRegexp_Context || filter->enableRegexp_Header || filter->enableRegexp_Payload)
+        if((filter->enableApid && filter->enableRegexp_Appid)
+           || (filter->enableCtid && filter->enableRegexp_Context)
+           || (filter->enableHeader && filter->enableRegexp_Header)
+           || (filter->enablePayload && filter->enableRegexp_Payload))
         {
             if(!filter->compileRegexps())
             {
-                // This is also validated in the UI part
-                qDebug() << "Error compiling a regexp\nin" << __FILE__ << __LINE__;
+                qWarning() << "Invalid regular expression in filter" << filter->name
+                           << filter->regexpError();
             }
         }
 
